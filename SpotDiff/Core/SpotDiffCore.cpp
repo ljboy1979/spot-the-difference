@@ -405,7 +405,11 @@ static AlignResult eccAffine(const cv::Mat& B, const cv::Mat& A) {
     } catch (...) {
         shx = shy = 0.0;
     }
-    cv::Mat warp = (cv::Mat_<float>(2, 3) << 1.f, 0.f, (float)shx, 0.f, 1.f, (float)shy);
+    cv::Mat warp = cv::Mat::zeros(2, 3, CV_32F);
+    warp.at<float>(0, 0) = 1.f;
+    warp.at<float>(0, 2) = (float)shx;
+    warp.at<float>(1, 1) = 1.f;
+    warp.at<float>(1, 2) = (float)shy;
     cv::TermCriteria crit(cv::TermCriteria::EPS | cv::TermCriteria::COUNT, 200, 1e-5);
     double cc = 0.0;
     try {
