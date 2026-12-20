@@ -53,7 +53,7 @@ struct Params {
     static constexpr double T_LO_MAX          = 12.0;
     static constexpr int    SUBTLE_ERODE      = 9;
     static constexpr int    SUBTLE_MIN_PX     = 120;
-    static constexpr double SHIFT_OK_FRAC     = 0.07;
+    static constexpr double SHIFT_OK_FRAC     = 0.068;
 
     static constexpr int    OVERLAY_E         = 40;
     static constexpr int    OVERLAY_G         = 210;

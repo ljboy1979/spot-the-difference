@@ -163,7 +163,9 @@ static bool findPanels(const cv::Mat& img, PanelSplit& out, std::string& err) {
             top = ar.first;
         }
         while (top > 0 && rowstd[top - 1] > 20.0) --top;
-        panels.emplace_back(top, e0);
+        int bot = e0;
+        while (bot + 1 < H && rowstd[bot + 1] > 20.0) ++bot;
+        panels.emplace_back(top, bot);
     }
 
     const int a0 = panels[0].first, a1 = panels[0].second;
