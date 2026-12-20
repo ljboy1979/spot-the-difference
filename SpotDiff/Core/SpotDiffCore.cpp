@@ -852,23 +852,33 @@ static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
     const int n = static_cast<int>(blobs.size());
     if (n == 0) return {};
 
+    // 合并阈值按画面宽度归一（1279px 截图基准），避免不同分辨率改变合并行为
+    double fk = 1.0;
+    if (!dE.empty()) fk = dE.cols / 1279.0;
+    else if (!edgeMask.empty()) fk = edgeMask.cols / 1279.0;
+    fk = std::max(0.5, std::min(2.0, fk));
+    const double mergeGap = P::MERGE_GAP * fk;
+    const double gapDirect = P::GAP_DIRECT * fk;
+    const double tinySide = P::TINY_SIDE * fk;
+    const double tinySideStrict = P::TINY_SIDE_STRICT * fk;
+
     auto isTinySrc = [](const Blob& b) {
         return b.source == "small" || b.source == "thin" || b.source == "mid";
     };
     auto tiny = [&](int i) {
         const Blob& b = blobs[i];
         if (isTinySrc(b)) return true;
-        return std::min(b.x1 - b.x0 + 1, b.y1 - b.y0 + 1) <= P::TINY_SIDE;
+        return std::min(b.x1 - b.x0 + 1, b.y1 - b.y0 + 1) <= tinySide;
     };
     auto tinyStrict = [&](int i) {
         const Blob& b = blobs[i];
         if (isTinySrc(b)) return true;
-        return std::min(b.x1 - b.x0 + 1, b.y1 - b.y0 + 1) <= P::TINY_SIDE_STRICT;
+        return std::min(b.x1 - b.x0 + 1, b.y1 - b.y0 + 1) <= tinySideStrict;
     };
 
     auto bandHasContent = [&](int x0, int x1, int y0, int y1, int gap) -> bool {
         if (x1 < x0 || y1 < y0 || edgeMask.empty()) return true;
-        if (gap > P::GAP_DIRECT && !dE.empty()) {
+        if (gap > gapDirect && !dE.empty()) {
             int cx0 = std::max(0, x0), cx1 = std::min(dE.cols - 1, x1);
             int cy0 = std::max(0, y0), cy1 = std::min(dE.rows - 1, y1);
             if (cx1 >= cx0 && cy1 >= cy0) {
@@ -1020,6 +1030,17 @@ static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
         int gap_y = std::max(a.y0, b.y0) - std::min(a.y1, b.y1);
         int ox = std::min(a.x1, b.x1) - std::max(a.x0, b.x0) + 1;
         int oy = std::min(a.y1, b.y1) - std::max(a.y0, b.y0) + 1;
+        // 即使弱阈值下零散像素连通，大间距且中心错位过大的两块也不能并成一个物体
+        if (!(tiny(ai) || tiny(bi))) {
+            if (0 <= gap_y && gap_y <= mergeGap && ox >= P::MERGE_XOVR * std::min(aw, bw) &&
+                gap_y > gapDirect &&
+                std::abs((a.x0 + a.x1) - (b.x0 + b.x1)) > 0.75 * std::max(aw, bw))
+                return false;
+            if (0 <= gap_x && gap_x <= mergeGap && oy >= P::MERGE_XOVR * std::min(ah, bh) &&
+                gap_x > gapDirect &&
+                std::abs((a.y0 + a.y1) - (b.y0 + b.y1)) > 0.75 * std::max(ah, bh))
+                return false;
+        }
         if (gap_x < 0 && gap_y < 0) {
             if (dE.empty()) return true;
             return weakConnected(ai, bi);      // bbox 搭角不等于同一处，弱阈值下连通才算
@@ -1027,34 +1048,29 @@ static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
 
         double dist = std::sqrt(double(std::pow(std::max(gap_x, 0), 2)) +
                                 double(std::pow(std::max(gap_y, 0), 2)));
-        if (dist <= P::MERGE_GAP && weakConnected(ai, bi)) return true;
+        if (dist <= gapDirect && weakConnected(ai, bi)) return true;
 
-        if (0 <= gap_y && gap_y <= P::MERGE_GAP && ox >= P::MERGE_XOVR * std::min(aw, bw)) {
+        if (0 <= gap_y && gap_y <= mergeGap && ox >= P::MERGE_XOVR * std::min(aw, bw)) {
             if (tiny(ai) || tiny(bi) || gap_y <= 1) return true;
-            if (gap_y > P::GAP_DIRECT &&
-                std::abs((a.x0 + a.x1) - (b.x0 + b.x1)) > 0.85 * std::max(aw, bw))
-                return false;               // 上下分离且水平错位过大 → 不是同一物体被遮挡
             int x0 = std::max(a.x0, b.x0), x1 = std::min(a.x1, b.x1);
             int y0 = std::min(a.y1, b.y1) + 1, y1 = std::max(a.y0, b.y0) - 1;
             return bandHasContent(x0, x1, y0, y1, gap_y);
         }
-        if (0 <= gap_x && gap_x <= P::MERGE_GAP && oy >= P::MERGE_XOVR * std::min(ah, bh)) {
+        if (0 <= gap_x && gap_x <= mergeGap && oy >= P::MERGE_XOVR * std::min(ah, bh)) {
             if (tiny(ai) || tiny(bi) || gap_x <= 1) return true;
-            if (gap_x > P::GAP_DIRECT &&
-                std::abs((a.y0 + a.y1) - (b.y0 + b.y1)) > 0.85 * std::max(ah, bh))
-                return false;               // 左右分离且垂直错位过大 → 不是同一物体被遮挡
             int x0 = std::min(a.x1, b.x1) + 1, x1 = std::max(a.x0, b.x0) - 1;
             int y0 = std::max(a.y0, b.y0), y1 = std::min(a.y1, b.y1);
             return bandHasContent(x0, x1, y0, y1, gap_x);
         }
         if (gap_x > 0 && gap_y > 0) {
-            if (dist <= P::GAP_DIRECT && diagAligned(ai, bi)) return true;
-            if ((tiny(ai) || tiny(bi)) && dist <= P::MERGE_GAP &&
+            if (dist <= gapDirect && diagAligned(ai, bi)) return true;
+            if ((tiny(ai) || tiny(bi)) && dist <= mergeGap &&
+                ((tiny(ai) && tiny(bi)) || std::min(gap_x, gap_y) <= gapDirect * 0.5) &&
                 !((tiny(ai) && tinyForeign(ai, bi)) ||
                   (tiny(bi) && tinyForeign(bi, ai)))) {
                 return true;
             }
-        } else if ((tinyStrict(ai) || tinyStrict(bi)) && dist <= P::MERGE_GAP &&
+        } else if ((tinyStrict(ai) || tinyStrict(bi)) && dist <= mergeGap &&
                    !((tinyStrict(ai) && tinyForeign(ai, bi)) ||
                      (tinyStrict(bi) && tinyForeign(bi, ai)))) {
             return true;
