@@ -1132,8 +1132,8 @@ static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
 
 static Slots readStatusSlots(const cv::Mat& img, int a0) {
     Slots res;
-    int y0 = std::max(0, a0 - 160);
-    int y1 = a0 - 2; // exclusive
+    int y0 = std::max(0, a0 - 220);
+    int y1 = std::min(img.rows, a0 + 110); // 槽位行可能紧贴面板 A，甚至被算进画面上沿，上下留足余量
     if (y1 <= y0) return res;
     cv::Mat reg = img(cv::Rect(0, y0, img.cols, y1 - y0));
     const int Hr = reg.rows, Wr = reg.cols;
