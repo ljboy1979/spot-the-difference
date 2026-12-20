@@ -56,7 +56,7 @@ struct Params {
     static constexpr double SHIFT_OK_FRAC     = 0.07;
 
     static constexpr int    OVERLAY_E         = 40;
-    static constexpr int    OVERLAY_G         = 180;
+    static constexpr int    OVERLAY_G         = 210;
     static constexpr int    OVERLAY_MIN_PX    = 1500;
     static constexpr int    OVERLAY_DILATE    = 17;
 };
