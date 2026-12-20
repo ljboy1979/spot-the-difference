@@ -1031,12 +1031,18 @@ static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
 
         if (0 <= gap_y && gap_y <= P::MERGE_GAP && ox >= P::MERGE_XOVR * std::min(aw, bw)) {
             if (tiny(ai) || tiny(bi) || gap_y <= 1) return true;
+            if (gap_y > P::GAP_DIRECT &&
+                std::abs((a.x0 + a.x1) - (b.x0 + b.x1)) > 0.85 * std::max(aw, bw))
+                return false;               // 上下分离且水平错位过大 → 不是同一物体被遮挡
             int x0 = std::max(a.x0, b.x0), x1 = std::min(a.x1, b.x1);
             int y0 = std::min(a.y1, b.y1) + 1, y1 = std::max(a.y0, b.y0) - 1;
             return bandHasContent(x0, x1, y0, y1, gap_y);
         }
         if (0 <= gap_x && gap_x <= P::MERGE_GAP && oy >= P::MERGE_XOVR * std::min(ah, bh)) {
             if (tiny(ai) || tiny(bi) || gap_x <= 1) return true;
+            if (gap_x > P::GAP_DIRECT &&
+                std::abs((a.y0 + a.y1) - (b.y0 + b.y1)) > 0.85 * std::max(ah, bh))
+                return false;               // 左右分离且垂直错位过大 → 不是同一物体被遮挡
             int x0 = std::min(a.x1, b.x1) + 1, x1 = std::max(a.x0, b.x0) - 1;
             int y0 = std::max(a.y0, b.y0), y1 = std::min(a.y1, b.y1);
             return bandHasContent(x0, x1, y0, y1, gap_x);
