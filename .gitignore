@@ -1,0 +1,11 @@
+.DS_Store
+DerivedData/
+build/
+*.xcarchive
+*.ipa
+xcuserdata/
+SpotDiff.xcodeproj/
+tools/test_engine.exe
+tools/test_dbg.exe
+tools/tmp_*.jpg
+tools/testcases/

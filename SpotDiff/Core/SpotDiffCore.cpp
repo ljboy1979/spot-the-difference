@@ -1,0 +1,1530 @@
+//
+//  SpotDiffCore.cpp
+//  Pure C++/OpenCV port of spot_diff.py (v4).
+//
+
+#include "SpotDiffCore.hpp"
+
+#include <opencv2/opencv.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <map>
+#include <set>
+#include <sstream>
+#include <utility>
+
+namespace spotdiff {
+namespace {
+
+using P = Params;
+
+const cv::Scalar kRingColor(105, 228, 160);    // BGR light green
+const cv::Scalar kRingInner(200, 246, 215);
+const cv::Scalar kWhiteRing(246, 246, 246);
+
+struct Blob {
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    int rawpx = 0;
+    double peak = 0.0;
+    std::string source; // hi / small / lo / thin / mid
+    std::vector<cv::Point> pts;
+};
+
+struct Group {
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    int rawpx = 0;
+    double peak = 0.0;
+    int parts = 0;
+    std::vector<cv::Point> pts;
+    bool subtle = false;
+    bool small = false;
+    bool thin = false;
+};
+
+static double medianOf(std::vector<double> v) {
+    if (v.empty()) return 0.0;
+    const size_t n = v.size();
+    std::sort(v.begin(), v.end());
+    if (n % 2 == 1) return v[n / 2];
+    return 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+
+static cv::Mat ellipseKernel(int k) {
+    return cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(k, k));
+}
+
+static cv::Mat rectKernel(int k) {
+    return cv::Mat::ones(k, k, CV_8UC1);
+}
+
+static void blur3(const cv::Mat& src, cv::Mat& dst) {
+    cv::GaussianBlur(src, dst, cv::Size(P::BLUR, P::BLUR), 0.0);
+}
+
+static cv::Mat grayOf(const cv::Mat& bgr) {
+    cv::Mat g;
+    cv::cvtColor(bgr, g, cv::COLOR_BGR2GRAY);
+    return g;
+}
+
+static int roundInt(double v) {
+    return static_cast<int>(std::llround(v));
+}
+
+// ---------------- 1. panel split ----------------
+
+struct PanelSplit {
+    PanelRect a, b;
+};
+
+static bool findPanels(const cv::Mat& img, PanelSplit& out, std::string& err) {
+    const int H = img.rows, W = img.cols;
+    std::vector<double> rowstd(H, 0.0);
+
+    // numpy: img[:, ::4].std(axis=1).mean(axis=1) -- population std per channel
+    for (int y = 0; y < H; ++y) {
+        const cv::Vec3b* row = img.ptr<cv::Vec3b>(y);
+        double sum[3] = {0, 0, 0};
+        double sq[3] = {0, 0, 0};
+        int n = 0;
+        for (int x = 0; x < W; x += 4) {
+            const cv::Vec3b& p = row[x];
+            for (int c = 0; c < 3; ++c) {
+                double v = p[c];
+                sum[c] += v;
+                sq[c] += v * v;
+            }
+            ++n;
+        }
+        double avgstd = 0.0;
+        if (n > 0) {
+            for (int c = 0; c < 3; ++c) {
+                double mean = sum[c] / n;
+                double var = sq[c] / n - mean * mean;
+                avgstd += std::sqrt(std::max(0.0, var));
+            }
+            avgstd /= 3.0;
+        }
+        rowstd[y] = avgstd;
+    }
+
+    std::vector<std::pair<int, int>> runsAll;
+    bool inb = false;
+    int s = 0;
+    for (int y = 0; y < H; ++y) {
+        bool content = rowstd[y] > 40.0;
+        if (content && !inb) {
+            inb = true;
+            s = y;
+        } else if (!content && inb) {
+            inb = false;
+            runsAll.emplace_back(s, y - 1);
+        }
+    }
+    if (inb) runsAll.emplace_back(s, H - 1);
+
+    std::vector<std::pair<int, int>> runs;
+    for (const auto& r : runsAll) {
+        if (r.second - r.first + 1 >= 250) runs.push_back(r);
+    }
+    if (runs.size() < 2) {
+        std::ostringstream os;
+        os << "未找到上下两幅画面 (runs=" << runs.size() << ")";
+        err = os.str();
+        return false;
+    }
+    std::sort(runs.begin(), runs.end(), [](const std::pair<int, int>& x, const std::pair<int, int>& y) {
+        return (x.second - x.first) > (y.second - y.first);
+    });
+    if (runs.size() > 2) runs.resize(2);
+
+    // 画面内部整条低对比色带可能把顶部切成一小段；先接主画面上方间隙 <=60px 的较长内容段
+    // （>=40px，排除状态栏小图标），再沿顶部逐行吞掉仍属于画面的低对比薄带（rowstd>20）。
+    std::set<std::pair<int, int>> mainSet(runs.begin(), runs.end());
+    std::vector<std::pair<int, int>> attach;
+    for (const auto& r : runsAll) {
+        if (r.second - r.first + 1 >= 40) attach.push_back(r);
+    }
+    std::sort(attach.begin(), attach.end(), [](const std::pair<int, int>& x, const std::pair<int, int>& y) {
+        return x.second > y.second;
+    });
+    std::sort(runs.begin(), runs.end());
+    std::vector<std::pair<int, int>> panels;
+    for (const auto& pr : runs) {
+        int s0 = pr.first, e0 = pr.second, top = s0;
+        for (const auto& ar : attach) {
+            if (mainSet.count(ar) || ar.second >= top) continue;
+            if (top - ar.second - 1 > 60) break;
+            top = ar.first;
+        }
+        while (top > 0 && rowstd[top - 1] > 20.0) --top;
+        panels.emplace_back(top, e0);
+    }
+
+    const int a0 = panels[0].first, a1 = panels[0].second;
+    const int b0 = panels[1].first, b1 = panels[1].second;
+
+    std::vector<double> colstd(W, 0.0);
+    for (int x = 0; x < W; ++x) {
+        double best = 0.0;
+        for (int which = 0; which < 2; ++which) {
+            int r0 = which == 0 ? a0 : b0;
+            int r1 = which == 0 ? a1 : b1;
+            double sum[3] = {0, 0, 0};
+            double sq[3] = {0, 0, 0};
+            int n = 0;
+            for (int y = r0; y <= r1; y += 4) {
+                const cv::Vec3b& p = img.at<cv::Vec3b>(y, x);
+                for (int c = 0; c < 3; ++c) {
+                    double v = p[c];
+                    sum[c] += v;
+                    sq[c] += v * v;
+                }
+                ++n;
+            }
+            double avgstd = 0.0;
+            if (n > 0) {
+                for (int c = 0; c < 3; ++c) {
+                    double mean = sum[c] / n;
+                    double var = sq[c] / n - mean * mean;
+                    avgstd += std::sqrt(std::max(0.0, var));
+                }
+                avgstd /= 3.0;
+            }
+            best = std::max(best, avgstd);
+        }
+        colstd[x] = best;
+    }
+    int x0 = -1, x1 = -1;
+    for (int x = 0; x < W; ++x) {
+        if (colstd[x] > 25.0) {
+            if (x0 < 0) x0 = x;
+            x1 = x;
+        }
+    }
+    if (x0 < 0) {
+        err = "未找到画面列范围";
+        return false;
+    }
+    out.a = PanelRect{a0, a1, x0, x1};
+    out.b = PanelRect{b0, b1, x0, x1};
+    return true;
+}
+
+// ---------------- 2. alignment ----------------
+
+struct Translation {
+    int dx = 0, dy = 0;
+};
+
+static Translation estimateTranslation(const cv::Mat& A, const cv::Mat& B) {
+    cv::Mat gA = grayOf(A), gB = grayOf(B);
+    const int h = std::min(gA.rows, gB.rows);   // 两幅画面偶尔差 1~2px，先裁到公共尺寸
+    const int w = std::min(gA.cols, gB.cols);
+    if (gA.rows != h || gA.cols != w) gA = gA(cv::Rect(0, 0, w, h));
+    if (gB.rows != h || gB.cols != w) gB = gB(cv::Rect(0, 0, w, h));
+    int base_dx = 0, base_dy = 0;
+
+    try {
+        cv::Mat fA, fB;
+        gA.convertTo(fA, CV_32F);
+        gB.convertTo(fB, CV_32F);
+        double resp = 0.0;
+        cv::Point2d shift = cv::phaseCorrelate(fA, fB, cv::noArray(), &resp);
+        if (std::isfinite(shift.x) && std::isfinite(shift.y) && resp >= 0.2) {
+            base_dx = roundInt(shift.x);
+            base_dy = roundInt(shift.y);
+        }
+    } catch (...) {
+        base_dx = base_dy = 0;
+    }
+
+    const int pw = 160, ph = 120;
+    std::vector<int> offx, offy;
+    const double fx[3] = {0.22, 0.50, 0.76};
+    const double fy[3] = {0.25, 0.52, 0.78};
+    for (int k = 0; k < 3; ++k) {
+        int x = static_cast<int>(fx[k] * (w - pw));
+        int y = static_cast<int>(fy[k] * (h - ph));
+        if (x < 0 || y < 0 || x + pw > w || y + ph > h) continue;
+        cv::Mat tpl = gA(cv::Rect(x, y, pw, ph));
+        int ex = x + base_dx, ey = y + base_dy;
+        int sx0 = ex - 3, sy0 = ey - 3;
+        int sx1 = ex + pw + 3, sy1 = ey + ph + 3;
+        if (sx0 < 0 || sy0 < 0 || sx1 > w || sy1 > h) continue;
+        cv::Mat res;
+        cv::matchTemplate(gB(cv::Rect(sx0, sy0, sx1 - sx0, sy1 - sy0)), tpl, res,
+                          cv::TM_CCOEFF_NORMED);
+        double mx = 0.0;
+        cv::Point loc;
+        cv::minMaxLoc(res, nullptr, &mx, nullptr, &loc);
+        if (mx > 0.90) {
+            offx.push_back(sx0 + loc.x - x);
+            offy.push_back(sy0 + loc.y - y);
+        }
+    }
+    if (offx.empty()) return {base_dx, base_dy};
+    std::vector<double> vx(offx.begin(), offx.end()), vy(offy.begin(), offy.end());
+    return {roundInt(medianOf(vx)), roundInt(medianOf(vy))};
+}
+
+struct CommonRegion {
+    cv::Mat A, B;
+    int ax0 = 0, ay0 = 0, bx0 = 0, by0 = 0;
+};
+
+static CommonRegion commonRegion(const cv::Mat& A, const cv::Mat& B, int dx, int dy) {
+    CommonRegion c;
+    int ay0 = std::max(0, -dy), by0 = std::max(0, dy);
+    int ax0 = std::max(0, -dx), bx0 = std::max(0, dx);
+    int h = std::min(A.rows - ay0, B.rows - by0);
+    int w = std::min(A.cols - ax0, B.cols - bx0);
+    c.ax0 = ax0; c.ay0 = ay0; c.bx0 = bx0; c.by0 = by0;
+    if (h > 0 && w > 0) {
+        c.A = A(cv::Rect(ax0, ay0, w, h));
+        c.B = B(cv::Rect(bx0, by0, w, h));
+    }
+    return c;
+}
+
+static double alignQuality(const cv::Mat& Aa, const cv::Mat& Ba) {
+    cv::Mat ga, gb;
+    blur3(grayOf(Aa), ga);
+    blur3(grayOf(Ba), gb);
+    cv::Mat ia, ib;
+    ga.convertTo(ia, CV_16S);
+    gb.convertTo(ib, CV_16S);
+    cv::Mat d;
+    cv::absdiff(ia, ib, d);
+    const int h = d.rows, w = d.cols;
+    int y0 = 8, y1 = h - 20;
+    int x0 = 4, x1 = w - 4;
+    if (y1 <= y0 || x1 <= x0) return 1.0;
+    long long bad = 0, total = 0;
+    for (int y = y0; y < y1; ++y) {
+        const int16_t* row = d.ptr<int16_t>(y);
+        for (int x = x0; x < x1; ++x) {
+            if (row[x] > 30) ++bad;
+            ++total;
+        }
+    }
+    return total > 0 ? static_cast<double>(bad) / static_cast<double>(total) : 1.0;
+}
+
+static cv::Mat erodeValid(const cv::Mat& valid, int k) {
+    cv::Mat out;
+    cv::erode(valid, out, rectKernel(k));
+    return out;
+}
+
+struct AlignResult {
+    bool ok = false;
+    cv::Mat Bw;
+    cv::Mat valid; // CV_8U 0/255, same size as Bw
+    std::string info;
+};
+
+static AlignResult featureHomography(const cv::Mat& B, const cv::Mat& A) {
+    AlignResult r;
+    cv::Mat gA = grayOf(A), gB = grayOf(B);
+    std::vector<cv::KeyPoint> kA, kB;
+    cv::Mat dA, dB;
+    try {
+        cv::Ptr<cv::SIFT> det = cv::SIFT::create(800);
+        det->detectAndCompute(gA, cv::noArray(), kA, dA);
+        det->detectAndCompute(gB, cv::noArray(), kB, dB);
+    } catch (...) {
+        return r;
+    }
+    if (dA.empty() || dB.empty() || kA.size() < 20 || kB.size() < 20) return r;
+
+    cv::BFMatcher bf(cv::NORM_L2, true);
+    std::vector<cv::DMatch> ms;
+    bf.match(dB, dA, ms);
+    std::sort(ms.begin(), ms.end(), [](const cv::DMatch& x, const cv::DMatch& y) {
+        return x.distance < y.distance;
+    });
+    if (ms.size() > 400) ms.resize(400);
+    if (ms.size() < 15) return r;
+
+    std::vector<cv::Point2f> src, dst;
+    src.reserve(ms.size());
+    dst.reserve(ms.size());
+    for (const auto& m : ms) {
+        src.push_back(kB[m.queryIdx].pt);
+        dst.push_back(kA[m.trainIdx].pt);
+    }
+    cv::Mat Hm, inl;
+    Hm = cv::findHomography(src, dst, cv::RANSAC, 3.0, inl);
+    if (Hm.empty() || inl.empty() || cv::countNonZero(inl) < 10) return r;
+
+    const int hb = B.rows, wb = B.cols;
+    const int ha = A.rows, wa = A.cols;
+    std::vector<cv::Point2f> corners = {
+        cv::Point2f(0, 0), cv::Point2f((float)wb, 0),
+        cv::Point2f((float)wb, (float)hb), cv::Point2f(0, (float)hb)
+    };
+    std::vector<cv::Point2f> tc;
+    cv::perspectiveTransform(corners, tc, Hm);
+    double area_ratio = std::abs(cv::contourArea(tc)) / static_cast<double>(wb * hb);
+    if (!(area_ratio > 0.25 && area_ratio < 4.0)) return r;
+
+    cv::warpPerspective(B, r.Bw, Hm, cv::Size(wa, ha), cv::INTER_LINEAR);
+    cv::Mat full = cv::Mat::ones(cv::Size(wb, hb), CV_8UC1) * 255;
+    cv::Mat valid;
+    cv::warpPerspective(full, valid, Hm, cv::Size(wa, ha), cv::INTER_NEAREST);
+    valid = erodeValid(valid, 9);
+    if (cv::countNonZero(valid) < 0.4 * double(wa) * double(ha)) return r;
+
+    std::ostringstream os;
+    os << "{\"inliers\":" << cv::countNonZero(inl)
+       << ",\"matches\":" << ms.size()
+       << ",\"area_ratio\":" << area_ratio << "}";
+    r.valid = valid;
+    r.info = os.str();
+    r.ok = true;
+    return r;
+}
+
+static AlignResult eccAffine(const cv::Mat& B, const cv::Mat& A) {
+    AlignResult r;
+    cv::Mat gA8 = grayOf(A), gB8 = grayOf(B);
+    cv::Mat gA, gB;
+    gA8.convertTo(gA, CV_32F, 1.0 / 255.0);
+    gB8.convertTo(gB, CV_32F, 1.0 / 255.0);
+    double shx = 0.0, shy = 0.0;
+    try {
+        cv::Point2d shift = cv::phaseCorrelate(gA, gB);
+        shx = shift.x;
+        shy = shift.y;
+    } catch (...) {
+        shx = shy = 0.0;
+    }
+    cv::Mat warp = (cv::Mat_<float>(2, 3) << 1.f, 0.f, (float)shx, 0.f, 1.f, (float)shy);
+    cv::TermCriteria crit(cv::TermCriteria::EPS | cv::TermCriteria::COUNT, 200, 1e-5);
+    double cc = 0.0;
+    try {
+        cc = cv::findTransformECC(gA, gB, warp, cv::MOTION_AFFINE, crit);
+    } catch (...) {
+        return r;
+    }
+    if (cc < 0.6) return r;
+    const int ha = gA.rows, wa = gA.cols;
+    cv::warpAffine(B, r.Bw, warp, cv::Size(wa, ha),
+                   cv::INTER_LINEAR | cv::WARP_INVERSE_MAP);
+    cv::Mat full = cv::Mat::ones(gB.size(), CV_8UC1) * 255;
+    cv::Mat valid;
+    cv::warpAffine(full, valid, warp, cv::Size(wa, ha),
+                   cv::INTER_NEAREST | cv::WARP_INVERSE_MAP);
+    valid = erodeValid(valid, 9);
+    if (cv::countNonZero(valid) < 0.4 * double(wa) * double(ha)) return r;
+
+    std::ostringstream os;
+    os << "{\"ecc\":" << cc << "}";
+    r.valid = valid;
+    r.info = os.str();
+    r.ok = true;
+    return r;
+}
+
+struct Alignment {
+    cv::Mat A, B;          // aligned panels, same size
+    int posAx = 0, posAy = 0;
+    int posBx = 0, posBy = 0;
+    std::string method;
+    std::string info;
+    bool hasValid = false;
+    cv::Mat valid;         // CV_8U 0/255, only when hasValid
+};
+
+static Alignment alignPanels(const cv::Mat& A, const cv::Mat& B) {
+    Alignment al;
+    Translation t = estimateTranslation(A, B);
+    CommonRegion cr = commonRegion(A, B, t.dx, t.dy);
+    double frac = 1.0;
+    if (!cr.A.empty() && !cr.B.empty()) frac = alignQuality(cr.A, cr.B);
+
+    auto useShift = [&]() {
+        al.A = cr.A; al.B = cr.B;
+        al.posAx = cr.ax0; al.posAy = cr.ay0;
+        al.posBx = cr.bx0; al.posBy = cr.by0;
+        al.method = "shift";
+        std::ostringstream os;
+        os << "{\"dx\":" << t.dx << ",\"dy\":" << t.dy << ",\"frac\":" << frac << "}";
+        al.info = os.str();
+        al.hasValid = false;
+    };
+
+    if (frac < P::SHIFT_OK_FRAC) {
+        useShift();
+        return al;
+    }
+
+    AlignResult hr = featureHomography(B, A);
+    if (hr.ok) {
+        al.A = A; al.B = hr.Bw;
+        al.posAx = al.posAy = al.posBx = al.posBy = 0;
+        al.method = "homography";
+        al.hasValid = true;
+        al.valid = hr.valid;
+        std::ostringstream os;
+        os << "{\"shift_frac\":" << frac << ",\"homography\":" << hr.info << "}";
+        al.info = os.str();
+        return al;
+    }
+
+    AlignResult er = eccAffine(B, A);
+    if (er.ok) {
+        al.A = A; al.B = er.Bw;
+        al.posAx = al.posAy = al.posBx = al.posBy = 0;
+        al.method = "affine";
+        al.hasValid = true;
+        al.valid = er.valid;
+        std::ostringstream os;
+        os << "{\"shift_frac\":" << frac << ",\"affine\":" << er.info << "}";
+        al.info = os.str();
+        return al;
+    }
+
+    useShift();
+    return al;
+}
+
+// ---------------- 3. overlay & dE ----------------
+
+static cv::Mat overlayMask(const cv::Mat& panel) {
+    const int h = panel.rows, w = panel.cols;
+    cv::Mat m = cv::Mat::zeros(h, w, CV_8UC1);
+    int count = 0;
+    for (int y = 0; y < h; ++y) {
+        const cv::Vec3b* row = panel.ptr<cv::Vec3b>(y);
+        uchar* mrow = m.ptr<uchar>(y);
+        for (int x = 0; x < w; ++x) {
+            int b = row[x][0], g = row[x][1], r = row[x][2];
+            int e = g - std::max(r, b);
+            if (e > P::OVERLAY_E && g > P::OVERLAY_G) {
+                mrow[x] = 255;
+                ++count;
+            }
+        }
+    }
+    if (count < P::OVERLAY_MIN_PX) return cv::Mat();
+    cv::Mat out;
+    cv::dilate(m, out, ellipseKernel(P::OVERLAY_DILATE));
+    return out;
+}
+
+static cv::Mat computeDE(const cv::Mat& Aa, const cv::Mat& Ba, const cv::Mat& usable) {
+    cv::Mat X, Y;
+    blur3(Aa, X);
+    blur3(Ba, Y);
+    cv::Mat La8, Lb8;
+    cv::cvtColor(X, La8, cv::COLOR_BGR2Lab);
+    cv::cvtColor(Y, Lb8, cv::COLOR_BGR2Lab);
+    cv::Mat La, Lb;
+    La8.convertTo(La, CV_32FC3);
+    Lb8.convertTo(Lb, CV_32FC3);
+
+    const int h = Aa.rows, w = Aa.cols;
+    cv::Mat dE(h, w, CV_32FC1, cv::Scalar(0));
+    const float scale = 100.0f / 255.0f;
+    for (int y = 0; y < h; ++y) {
+        const cv::Vec3f* pa = La.ptr<cv::Vec3f>(y);
+        const cv::Vec3f* pb = Lb.ptr<cv::Vec3f>(y);
+        const uchar* urow = usable.ptr<uchar>(y);
+        float* drow = dE.ptr<float>(y);
+        for (int x = 0; x < w; ++x) {
+            float v = 0.0f;
+            if (urow[x] != 0 && y >= 6 && y < h - 18 && x >= 3 && x < w - 3) {
+                float dl = pa[x][0] * scale - pb[x][0] * scale;
+                float da = pa[x][1] - pb[x][1];
+                float db = pa[x][2] - pb[x][2];
+                v = std::sqrt(dl * dl + da * da + db * db);
+            }
+            drow[x] = v;
+        }
+    }
+    return dE;
+}
+
+struct Thresholds {
+    double t_hi = P::T_HI_MIN, t_lo = P::T_LO_MIN;
+    double med = 0.0, sigma = 0.0;
+};
+
+static Thresholds adaptiveThresholds(const cv::Mat& dE, const cv::Mat& usable) {
+    Thresholds r;
+    std::vector<double> sub;
+    sub.reserve((dE.rows / 2 + 1) * (dE.cols / 2 + 1));
+    for (int y = 0; y < dE.rows; y += 2) {
+        const float* drow = dE.ptr<float>(y);
+        const uchar* urow = usable.ptr<uchar>(y);
+        for (int x = 0; x < dE.cols; x += 2) {
+            if (urow[x] != 0) sub.push_back(drow[x]);
+        }
+    }
+    if (sub.empty()) return r;
+    r.med = medianOf(sub);
+    std::vector<double> dev;
+    dev.reserve(sub.size());
+    for (double v : sub) dev.push_back(std::abs(v - r.med));
+    double mad = medianOf(dev);
+    r.sigma = 1.4826 * mad;
+    r.t_hi = std::min(std::max(r.med + P::K_HI * r.sigma, P::T_HI_MIN), P::T_HI_MAX);
+    r.t_lo = std::min(std::max(r.med + P::K_LO * r.sigma, P::T_LO_MIN), P::T_LO_MAX);
+    r.t_lo = std::min(r.t_lo, r.t_hi * 0.75);
+    return r;
+}
+
+// ---------------- 4. candidate detection ----------------
+
+static cv::Mat thresholdMask(const cv::Mat& dE, const cv::Mat& usable, double t) {
+    cv::Mat m = cv::Mat::zeros(dE.size(), CV_8UC1);
+    for (int y = 0; y < dE.rows; ++y) {
+        const float* drow = dE.ptr<float>(y);
+        const uchar* urow = usable.ptr<uchar>(y);
+        uchar* mrow = m.ptr<uchar>(y);
+        for (int x = 0; x < dE.cols; ++x) {
+            if (urow[x] != 0 && drow[x] > t) mrow[x] = 255;
+        }
+    }
+    return m;
+}
+
+static std::vector<Blob> detectCandidates(const cv::Mat& dE, const cv::Mat& usable,
+                                          double t_hi, double t_lo) {
+    std::vector<Blob> blobs;
+    const int H = dE.rows, W = dE.cols;
+
+    // (a) strong threshold
+    cv::Mat m_hi = thresholdMask(dE, usable, t_hi);
+    cv::morphologyEx(m_hi, m_hi, cv::MORPH_OPEN, rectKernel(P::OPEN_K));
+    cv::Mat md;
+    cv::dilate(m_hi, md, ellipseKernel(P::DILATE_K));
+    {
+        cv::Mat lab, stats, cents;
+        int n = cv::connectedComponentsWithStats(md, lab, stats, cents, 8, CV_32S);
+        for (int i = 1; i < n; ++i) {
+            int bx = stats.at<int>(i, cv::CC_STAT_LEFT);
+            int by = stats.at<int>(i, cv::CC_STAT_TOP);
+            int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
+            int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+            int barea = stats.at<int>(i, cv::CC_STAT_AREA);
+            if (barea < P::MIN_BOX_AREA) continue;
+            cv::Rect rect(bx, by, bw, bh);
+            cv::Mat labSl = lab(rect), mSl = m_hi(rect), dSl = dE(rect);
+            int rawpx = 0, minx = W, miny = H, maxx = -1, maxy = -1;
+            double peak = 0.0;
+            std::vector<cv::Point> pts;
+            for (int yy = 0; yy < bh; ++yy) {
+                const int* lr = labSl.ptr<int>(yy);
+                const uchar* mr = mSl.ptr<uchar>(yy);
+                const float* dr = dSl.ptr<float>(yy);
+                for (int xx = 0; xx < bw; ++xx) {
+                    if (lr[xx] == i) {
+                        if (dr[xx] > peak) peak = dr[xx];
+                        if (mr[xx] > 0) {
+                            ++rawpx;
+                            pts.emplace_back(bx + xx, by + yy);
+                            if (bx + xx < minx) minx = bx + xx;
+                            if (bx + xx > maxx) maxx = bx + xx;
+                            if (by + yy < miny) miny = by + yy;
+                            if (by + yy > maxy) maxy = by + yy;
+                        }
+                    }
+                }
+            }
+            if (rawpx < P::SMALL_MIN_PX) continue;
+            if (rawpx < P::MIN_RAW_PX && peak < P::SMALL_PEAK_X * t_hi) continue;
+            Blob b;
+            b.x0 = minx; b.y0 = miny; b.x1 = maxx; b.y1 = maxy;
+            b.rawpx = rawpx; b.peak = peak;
+            b.source = rawpx >= P::MIN_RAW_PX ? "hi" : "small";
+            b.pts = std::move(pts);
+            blobs.push_back(std::move(b));
+        }
+    }
+
+    // (b) weak threshold, thick region only
+    {
+        cv::Mat m_lo = thresholdMask(dE, usable, t_lo);
+        cv::morphologyEx(m_lo, m_lo, cv::MORPH_OPEN, rectKernel(P::OPEN_K));
+        cv::Mat thick;
+        cv::erode(m_lo, thick, ellipseKernel(P::SUBTLE_ERODE));
+        cv::Mat lab2, stats2, cents2;
+        int n2 = cv::connectedComponentsWithStats(m_lo, lab2, stats2, cents2, 8, CV_32S);
+        for (int i = 1; i < n2; ++i) {
+            int bx = stats2.at<int>(i, cv::CC_STAT_LEFT);
+            int by = stats2.at<int>(i, cv::CC_STAT_TOP);
+            int bw = stats2.at<int>(i, cv::CC_STAT_WIDTH);
+            int bh = stats2.at<int>(i, cv::CC_STAT_HEIGHT);
+            int barea = stats2.at<int>(i, cv::CC_STAT_AREA);
+            if (barea < std::max(P::MIN_RAW_PX, 200)) continue;
+            cv::Rect rect(bx, by, bw, bh);
+            cv::Mat lsl = lab2(rect), mdsl = md(rect), thsl = thick(rect), dsl = dE(rect);
+            bool overlaps = false;
+            int thickCount = 0, minx = W, miny = H, maxx = -1, maxy = -1;
+            double peak = 0.0;
+            std::vector<cv::Point> pts;
+            for (int yy = 0; yy < bh; ++yy) {
+                const int* lr = lsl.ptr<int>(yy);
+                const uchar* mdr = mdsl.ptr<uchar>(yy);
+                const uchar* thr = thsl.ptr<uchar>(yy);
+                const float* dr = dsl.ptr<float>(yy);
+                for (int xx = 0; xx < bw; ++xx) {
+                    if (lr[xx] != i) continue;
+                    if (mdr[xx] > 0) overlaps = true;
+                    if (thr[xx] > 0) ++thickCount;
+                    if (dr[xx] > peak) peak = dr[xx];
+                    pts.emplace_back(bx + xx, by + yy);
+                    if (bx + xx < minx) minx = bx + xx;
+                    if (bx + xx > maxx) maxx = bx + xx;
+                    if (by + yy < miny) miny = by + yy;
+                    if (by + yy > maxy) maxy = by + yy;
+                }
+            }
+            if (overlaps) continue;
+            if (thickCount < P::SUBTLE_MIN_PX) continue;
+            Blob b;
+            b.x0 = minx; b.y0 = miny; b.x1 = maxx; b.y1 = maxy;
+            b.rawpx = barea; b.peak = peak;
+            b.source = "lo";
+            b.pts = std::move(pts);
+            blobs.push_back(std::move(b));
+        }
+    }
+
+    // (c) thin line channel
+    {
+        cv::Mat m_raw = thresholdMask(dE, usable, t_hi);
+        cv::Mat mt_d;
+        cv::dilate(m_raw, mt_d, ellipseKernel(P::THIN_GAP_K));
+        cv::Mat lab3, stats3, cents3;
+        int n3 = cv::connectedComponentsWithStats(mt_d, lab3, stats3, cents3, 8, CV_32S);
+        for (int i = 1; i < n3; ++i) {
+            int bx = stats3.at<int>(i, cv::CC_STAT_LEFT);
+            int by = stats3.at<int>(i, cv::CC_STAT_TOP);
+            int bw = stats3.at<int>(i, cv::CC_STAT_WIDTH);
+            int bh = stats3.at<int>(i, cv::CC_STAT_HEIGHT);
+            cv::Rect rect(bx, by, bw, bh);
+            cv::Mat lsl = lab3(rect), mdsl = md(rect), rawsl = m_raw(rect), dsl = dE(rect);
+            bool overlaps = false;
+            int rawpx = 0;
+            double peak = -1.0;
+            int bestPy = 0, bestPx = 0;
+            std::vector<cv::Point> pts;
+            for (int yy = 0; yy < bh; ++yy) {
+                const int* lr = lsl.ptr<int>(yy);
+                const uchar* mdr = mdsl.ptr<uchar>(yy);
+                const uchar* rr = rawsl.ptr<uchar>(yy);
+                const float* dr = dsl.ptr<float>(yy);
+                for (int xx = 0; xx < bw; ++xx) {
+                    if (lr[xx] != i) continue;
+                    if (mdr[xx] > 0) overlaps = true;
+                    if (rr[xx] > 0) {
+                        ++rawpx;
+                        pts.emplace_back(bx + xx, by + yy);
+                        if (dr[xx] > peak) {
+                            peak = dr[xx];
+                            bestPy = yy;
+                            bestPx = xx;
+                        }
+                    }
+                }
+            }
+            if (overlaps) continue;
+            if (rawpx < P::THIN_MIN_PX) continue;
+            if (peak < P::THIN_PEAK_X * t_hi) continue;
+
+            const int pad = 40;
+            int sy0 = std::max(0, by - pad), sy1 = std::min(H, by + bh + pad);
+            int sx0 = std::max(0, bx - pad), sx1 = std::min(W, bx + bw + pad);
+            cv::Mat sub = dE(cv::Rect(sx0, sy0, sx1 - sx0, sy1 - sy0));
+            double supportT = std::max(t_lo, P::THIN_SUPPORT_FRAC * t_hi);
+            cv::Mat sm = cv::Mat::zeros(sub.size(), CV_8UC1);
+            for (int yy = 0; yy < sub.rows; ++yy) {
+                const float* sr = sub.ptr<float>(yy);
+                uchar* smr = sm.ptr<uchar>(yy);
+                for (int xx = 0; xx < sub.cols; ++xx) {
+                    if (sr[xx] > supportT) smr[xx] = 255;
+                }
+            }
+            cv::Mat labs, statss, centss;
+            cv::connectedComponentsWithStats(sm, labs, statss, centss, 8, CV_32S);
+            int gy = by + bestPy - sy0;
+            int gx = bx + bestPx - sx0;
+            int li = (gy >= 0 && gy < labs.rows && gx >= 0 && gx < labs.cols)
+                         ? labs.at<int>(gy, gx) : 0;
+            if (li == 0 || statss.at<int>(li, cv::CC_STAT_AREA) < P::THIN_SUPPORT_MIN) continue;
+
+            int minx = W, miny = H, maxx = -1, maxy = -1;
+            for (const auto& pt : pts) {
+                minx = std::min(minx, pt.x); maxx = std::max(maxx, pt.x);
+                miny = std::min(miny, pt.y); maxy = std::max(maxy, pt.y);
+            }
+            Blob b;
+            b.x0 = minx; b.y0 = miny; b.x1 = maxx; b.y1 = maxy;
+            b.rawpx = rawpx; b.peak = peak;
+            b.source = "thin";
+            b.pts = std::move(pts);
+            blobs.push_back(std::move(b));
+        }
+    }
+
+    // (d) medium-contrast pattern channel
+    {
+        double midT = P::MID_K * t_hi;
+        cv::Mat m_mid = thresholdMask(dE, usable, midT);
+        cv::morphologyEx(m_mid, m_mid, cv::MORPH_OPEN, rectKernel(P::OPEN_K));
+        cv::morphologyEx(m_mid, m_mid, cv::MORPH_CLOSE, ellipseKernel(P::MID_CLOSE_K));
+        cv::Mat covered = cv::Mat::zeros(H, W, CV_8UC1);
+        for (const auto& b : blobs) {
+            int y0 = std::max(0, b.y0), y1 = std::min(H, b.y1 + 1);
+            int x0 = std::max(0, b.x0), x1 = std::min(W, b.x1 + 1);
+            if (x1 > x0 && y1 > y0) covered(cv::Rect(x0, y0, x1 - x0, y1 - y0)).setTo(1);
+        }
+        cv::Mat lab4, stats4, cents4;
+        int n4 = cv::connectedComponentsWithStats(m_mid, lab4, stats4, cents4, 8, CV_32S);
+        for (int i = 1; i < n4; ++i) {
+            int bx = stats4.at<int>(i, cv::CC_STAT_LEFT);
+            int by = stats4.at<int>(i, cv::CC_STAT_TOP);
+            int bw = stats4.at<int>(i, cv::CC_STAT_WIDTH);
+            int bh = stats4.at<int>(i, cv::CC_STAT_HEIGHT);
+            int barea = stats4.at<int>(i, cv::CC_STAT_AREA);
+            if (barea < P::MID_MIN_AREA) continue;
+            if (bx <= P::MID_EDGE_PAD || by <= P::MID_EDGE_PAD ||
+                bx + bw >= W - P::MID_EDGE_PAD || by + bh >= H - P::MID_EDGE_PAD) continue;
+            cv::Rect rect(bx, by, bw, bh);
+            cv::Mat lsl = lab4(rect), covsl = covered(rect), dsl = dE(rect);
+            int coverCount = 0, rawpx = 0;
+            int minx = W, miny = H, maxx = -1, maxy = -1;
+            double peak = 0.0;
+            std::vector<cv::Point> pts;
+            for (int yy = 0; yy < bh; ++yy) {
+                const int* lr = lsl.ptr<int>(yy);
+                const uchar* cr = covsl.ptr<uchar>(yy);
+                const float* dr = dsl.ptr<float>(yy);
+                for (int xx = 0; xx < bw; ++xx) {
+                    if (lr[xx] != i) continue;
+                    if (cr[xx] > 0) ++coverCount;
+                    if (dr[xx] > peak) peak = dr[xx];
+                    if (dr[xx] > midT) {
+                        ++rawpx;
+                        pts.emplace_back(bx + xx, by + yy);
+                        if (bx + xx < minx) minx = bx + xx;
+                        if (bx + xx > maxx) maxx = bx + xx;
+                        if (by + yy < miny) miny = by + yy;
+                        if (by + yy > maxy) maxy = by + yy;
+                    }
+                }
+            }
+            if (coverCount > P::MID_COVER_FRAC * barea) continue;
+            if (rawpx < P::SMALL_MIN_PX) continue;
+            Blob b;
+            b.x0 = minx; b.y0 = miny; b.x1 = maxx; b.y1 = maxy;
+            b.rawpx = rawpx; b.peak = peak;
+            b.source = "mid";
+            b.pts = std::move(pts);
+            blobs.push_back(std::move(b));
+        }
+    }
+
+    return blobs;
+}
+
+// ---------------- 5. merge blobs ----------------
+
+static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
+                                     const cv::Mat& edgeMask,
+                                     const cv::Mat& dE,
+                                     double t_lo) {
+    const int n = static_cast<int>(blobs.size());
+    if (n == 0) return {};
+
+    auto isTinySrc = [](const Blob& b) {
+        return b.source == "small" || b.source == "thin" || b.source == "mid";
+    };
+    auto tiny = [&](int i) {
+        const Blob& b = blobs[i];
+        if (isTinySrc(b)) return true;
+        return std::min(b.x1 - b.x0 + 1, b.y1 - b.y0 + 1) <= P::TINY_SIDE;
+    };
+    auto tinyStrict = [&](int i) {
+        const Blob& b = blobs[i];
+        if (isTinySrc(b)) return true;
+        return std::min(b.x1 - b.x0 + 1, b.y1 - b.y0 + 1) <= P::TINY_SIDE_STRICT;
+    };
+
+    auto bandHasContent = [&](int x0, int x1, int y0, int y1, int gap) -> bool {
+        if (x1 < x0 || y1 < y0 || edgeMask.empty()) return true;
+        if (gap > P::GAP_DIRECT && !dE.empty()) {
+            int cx0 = std::max(0, x0), cx1 = std::min(dE.cols - 1, x1);
+            int cy0 = std::max(0, y0), cy1 = std::min(dE.rows - 1, y1);
+            if (cx1 >= cx0 && cy1 >= cy0) {
+                cv::Rect r(cx0, cy0, cx1 - cx0 + 1, cy1 - cy0 + 1);
+                cv::Mat dsub = dE(r);
+                if (dsub.total() > 0) {
+                    long long cnt = 0;
+                    for (int yy = 0; yy < dsub.rows; ++yy) {
+                        const float* dr = dsub.ptr<float>(yy);
+                        for (int xx = 0; xx < dsub.cols; ++xx) {
+                            if (dr[xx] > t_lo) ++cnt;
+                        }
+                    }
+                    // Python: if dsub.size: return (dsub > t_lo).mean() <= BAND_QUIET_FRAC
+                    // (does NOT fall back to the edge check when not quiet)
+                    return static_cast<double>(cnt) / dsub.total() <= P::BAND_QUIET_FRAC;
+                }
+            }
+        }
+        int cx0 = std::max(0, x0), cx1 = std::min(edgeMask.cols - 1, x1);
+        int cy0 = std::max(0, y0), cy1 = std::min(edgeMask.rows - 1, y1);
+        if (cx1 < cx0 || cy1 < cy0) return true;
+        cv::Rect r(cx0, cy0, cx1 - cx0 + 1, cy1 - cy0 + 1);
+        cv::Mat sub = edgeMask(r);
+        if (sub.empty()) return true;
+        double mean = cv::mean(sub)[0] / 255.0;
+        return mean >= P::EDGE_OCC_FRAC;
+    };
+
+    std::map<std::pair<int, int>, bool> wcCache;
+    auto weakConnected = [&](int ai, int bi) -> bool {
+        std::pair<int, int> key(std::min(ai, bi), std::max(ai, bi));
+        auto it = wcCache.find(key);
+        if (it != wcCache.end()) return it->second;
+
+        const Blob& a = blobs[ai];
+        const Blob& b = blobs[bi];
+        const int H_ = dE.rows, W_ = dE.cols;
+        const int pad = 2;
+        int x0 = std::max(0, std::min(a.x0, b.x0) - pad);
+        int x1 = std::min(W_ - 1, std::max(a.x1, b.x1) + pad);
+        int y0 = std::max(0, std::min(a.y0, b.y0) - pad);
+        int y1 = std::min(H_ - 1, std::max(a.y1, b.y1) + pad);
+        if (x1 < x0 || y1 < y0) {
+            wcCache[key] = false;
+            return false;
+        }
+        cv::Rect r(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+        cv::Mat sub = cv::Mat::zeros(r.height, r.width, CV_8UC1);
+        cv::Mat dsub = dE(r);
+        for (int yy = 0; yy < dsub.rows; ++yy) {
+            const float* dr = dsub.ptr<float>(yy);
+            uchar* sr = sub.ptr<uchar>(yy);
+            for (int xx = 0; xx < dsub.cols; ++xx) {
+                if (dr[xx] > t_lo) sr[xx] = 255;
+            }
+        }
+        cv::Mat lab;
+        cv::connectedComponents(sub, lab, 8, CV_32S);
+
+        auto labelsOf = [&](const Blob& bb) {
+            std::set<int> s;
+            int bx0 = std::max(0, bb.x0 - x0), bx1 = std::min(x1 - x0, bb.x1 - x0);
+            int by0 = std::max(0, bb.y0 - y0), by1 = std::min(y1 - y0, bb.y1 - y0);
+            for (int yy = by0; yy <= by1; ++yy) {
+                const int* lr = lab.ptr<int>(yy);
+                for (int xx = bx0; xx <= bx1; ++xx) {
+                    if (lr[xx] != 0) s.insert(lr[xx]);
+                }
+            }
+            return s;
+        };
+        std::set<int> la = labelsOf(a), lb = labelsOf(b);
+        bool hit = false;
+        for (int v : la) {
+            if (lb.count(v)) { hit = true; break; }
+        }
+        wcCache[key] = hit;
+        return hit;
+    };
+
+    auto tinyForeign = [&](int ti, int other) -> bool {
+        if (!tiny(ti)) return false;
+        for (int c = 0; c < n; ++c) {
+            if (c == ti || c == other) continue;
+            if (weakConnected(ti, c)) return true;
+        }
+        return false;
+    };
+
+    struct AxisInfo {
+        double mx = 0.0, my = 0.0, ax = 0.0, ay = 0.0, elong = 0.0;
+        bool valid = false;
+    };
+    std::map<int, AxisInfo> axisCache;
+    auto axisInfo = [&](int idx) -> const AxisInfo& {
+        auto it = axisCache.find(idx);
+        if (it != axisCache.end()) return it->second;
+        AxisInfo info;
+        const Blob& b = blobs[idx];
+        const int m = static_cast<int>(b.pts.size());
+        if (m >= 8) {
+            double sx = 0.0, sy = 0.0;
+            for (const auto& pt : b.pts) { sx += pt.x; sy += pt.y; }
+            double mx = sx / m, my = sy / m;
+            double cxx = 0.0, cyy = 0.0, cxy = 0.0;
+            for (const auto& pt : b.pts) {
+                double dx = pt.x - mx, dy = pt.y - my;
+                cxx += dx * dx; cyy += dy * dy; cxy += dx * dy;
+            }
+            cxx /= m; cyy /= m; cxy /= m;
+            double tr = cxx + cyy;
+            double half = 0.5 * (cxx - cyy);
+            double disc = std::sqrt(std::max(0.0, half * half + cxy * cxy));
+            double l1 = 0.5 * tr + disc;
+            double l2 = std::max(1e-9, 0.5 * tr - disc);
+            info.mx = mx; info.my = my;
+            info.elong = std::sqrt(std::max(1e-9, l1) / l2);
+            double vx = cxy, vy = l1 - cxx;
+            if (std::abs(vx) + std::abs(vy) < 1e-12) { vx = 1.0; vy = 0.0; }
+            double vn = std::sqrt(vx * vx + vy * vy);
+            info.ax = vx / vn; info.ay = vy / vn;
+            info.valid = true;
+        }
+        auto res = axisCache.emplace(idx, info);
+        return res.first->second;
+    };
+    auto diagAligned = [&](int ai, int bi) -> bool {
+        const AxisInfo& ia = axisInfo(ai);
+        const AxisInfo& ib = axisInfo(bi);
+        if (!ia.valid || !ib.valid) return false;
+        const double kElongMin = 3.0, kAlignDeg = 10.0;
+        if (ia.elong < kElongMin || ib.elong < kElongMin) return false;
+        double vx = ib.mx - ia.mx, vy = ib.my - ia.my;
+        double vn = std::sqrt(vx * vx + vy * vy);
+        if (vn < 1e-6) return true;
+        vx /= vn; vy /= vn;
+        double cmin = std::cos(kAlignDeg * 3.14159265358979323846 / 180.0);
+        return std::abs(ia.ax * vx + ia.ay * vy) >= cmin &&
+               std::abs(ib.ax * vx + ib.ay * vy) >= cmin;
+    };
+
+    auto nearPair = [&](int ai, int bi) -> bool {
+        const Blob& a = blobs[ai];
+        const Blob& b = blobs[bi];
+        int aw = a.x1 - a.x0 + 1, ah = a.y1 - a.y0 + 1;
+        int bw = b.x1 - b.x0 + 1, bh = b.y1 - b.y0 + 1;
+        int gap_x = std::max(a.x0, b.x0) - std::min(a.x1, b.x1);
+        int gap_y = std::max(a.y0, b.y0) - std::min(a.y1, b.y1);
+        int ox = std::min(a.x1, b.x1) - std::max(a.x0, b.x0) + 1;
+        int oy = std::min(a.y1, b.y1) - std::max(a.y0, b.y0) + 1;
+        if (gap_x < 0 && gap_y < 0) {
+            if (dE.empty()) return true;
+            return weakConnected(ai, bi);      // bbox 搭角不等于同一处，弱阈值下连通才算
+        }
+
+        double dist = std::sqrt(double(std::pow(std::max(gap_x, 0), 2)) +
+                                double(std::pow(std::max(gap_y, 0), 2)));
+        if (dist <= P::MERGE_GAP && weakConnected(ai, bi)) return true;
+
+        if (0 <= gap_y && gap_y <= P::MERGE_GAP && ox >= P::MERGE_XOVR * std::min(aw, bw)) {
+            if (tiny(ai) || tiny(bi) || gap_y <= 1) return true;
+            int x0 = std::max(a.x0, b.x0), x1 = std::min(a.x1, b.x1);
+            int y0 = std::min(a.y1, b.y1) + 1, y1 = std::max(a.y0, b.y0) - 1;
+            return bandHasContent(x0, x1, y0, y1, gap_y);
+        }
+        if (0 <= gap_x && gap_x <= P::MERGE_GAP && oy >= P::MERGE_XOVR * std::min(ah, bh)) {
+            if (tiny(ai) || tiny(bi) || gap_x <= 1) return true;
+            int x0 = std::min(a.x1, b.x1) + 1, x1 = std::max(a.x0, b.x0) - 1;
+            int y0 = std::max(a.y0, b.y0), y1 = std::min(a.y1, b.y1);
+            return bandHasContent(x0, x1, y0, y1, gap_x);
+        }
+        if (gap_x > 0 && gap_y > 0) {
+            if (dist <= P::GAP_DIRECT && diagAligned(ai, bi)) return true;
+            if ((tiny(ai) || tiny(bi)) && dist <= P::MERGE_GAP &&
+                !((tiny(ai) && tinyForeign(ai, bi)) ||
+                  (tiny(bi) && tinyForeign(bi, ai)))) {
+                return true;
+            }
+        } else if ((tinyStrict(ai) || tinyStrict(bi)) && dist <= P::MERGE_GAP &&
+                   !((tinyStrict(ai) && tinyForeign(ai, bi)) ||
+                     (tinyStrict(bi) && tinyForeign(bi, ai)))) {
+            return true;
+        }
+        return false;
+    };
+
+    std::vector<int> parent(n);
+    for (int i = 0; i < n; ++i) parent[i] = i;
+    std::function<int(int)> find = [&](int x) {
+        while (parent[x] != x) {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        return x;
+    };
+    for (int i = 0; i < n; ++i) {
+        for (int j = i + 1; j < n; ++j) {
+            if (nearPair(i, j)) {
+                parent[find(i)] = find(j);
+            }
+        }
+    }
+
+    std::map<int, std::vector<int>> groupsMap;
+    for (int i = 0; i < n; ++i) groupsMap[find(i)].push_back(i);
+
+    std::vector<Group> out;
+    out.reserve(groupsMap.size());
+    for (const auto& kv : groupsMap) {
+        const std::vector<int>& idx = kv.second;
+        Group g;
+        g.x0 = blobs[idx[0]].x0; g.y0 = blobs[idx[0]].y0;
+        g.x1 = blobs[idx[0]].x1; g.y1 = blobs[idx[0]].y1;
+        g.rawpx = 0; g.peak = 0.0; g.parts = static_cast<int>(idx.size());
+        g.subtle = true; g.small = true; g.thin = true;
+        for (int i : idx) {
+            const Blob& b = blobs[i];
+            g.x0 = std::min(g.x0, b.x0); g.y0 = std::min(g.y0, b.y0);
+            g.x1 = std::max(g.x1, b.x1); g.y1 = std::max(g.y1, b.y1);
+            g.rawpx += b.rawpx;
+            g.peak = std::max(g.peak, b.peak);
+            g.pts.insert(g.pts.end(), b.pts.begin(), b.pts.end());
+            if (b.source != "lo") g.subtle = false;
+            if (b.source != "small") g.small = false;
+            if (b.source != "thin") g.thin = false;
+        }
+        out.push_back(std::move(g));
+    }
+    std::stable_sort(out.begin(), out.end(), [](const Group& a, const Group& b) {
+        int ra = a.y0 / 120, rb = b.y0 / 120;
+        if (ra != rb) return ra < rb;
+        return a.x0 < b.x0;
+    });
+    return out;
+}
+
+// ---------------- 6. status slots ----------------
+
+static Slots readStatusSlots(const cv::Mat& img, int a0) {
+    Slots res;
+    int y0 = std::max(0, a0 - 160);
+    int y1 = a0 - 2; // exclusive
+    if (y1 <= y0) return res;
+    cv::Mat reg = img(cv::Rect(0, y0, img.cols, y1 - y0));
+    const int Hr = reg.rows, Wr = reg.cols;
+    if (Hr < 20 || Wr < 20) return res;
+
+    cv::Mat wm = cv::Mat::zeros(Hr, Wr, CV_8UC1);
+    for (int y = 0; y < Hr; ++y) {
+        const cv::Vec3b* row = reg.ptr<cv::Vec3b>(y);
+        uchar* wr = wm.ptr<uchar>(y);
+        for (int x = 0; x < Wr; ++x) {
+            int mn = std::min({int(row[x][0]), int(row[x][1]), int(row[x][2])});
+            if (mn > 195) wr[x] = 255;
+        }
+    }
+    cv::Mat lab, stats, cents;
+    int n = cv::connectedComponentsWithStats(wm, lab, stats, cents, 8, CV_32S);
+    struct Comp {
+        int x0, y0, x1, y1;
+        double e;
+    };
+    std::vector<Comp> comps;
+    for (int i = 1; i < n; ++i) {
+        int bx = stats.at<int>(i, cv::CC_STAT_LEFT);
+        int by = stats.at<int>(i, cv::CC_STAT_TOP);
+        int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
+        int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+        int area = stats.at<int>(i, cv::CC_STAT_AREA);
+        if (!(area >= 55 && area <= 900 && bw >= 7 && bw <= 60 && bh >= 7 && bh <= 60)) continue;
+        int x0e = std::max(0, bx - 9), x1e = std::min(Wr, bx + bw + 9);
+        int y0e = std::max(0, by - 9), y1e = std::min(Hr, by + bh + 9);
+        double sum[3] = {0, 0, 0};
+        long long cnt = 0;
+        for (int yy = y0e; yy < y1e; ++yy) {
+            const cv::Vec3b* row = reg.ptr<cv::Vec3b>(yy);
+            for (int xx = x0e; xx < x1e; ++xx) {
+                if (xx >= bx && xx < bx + bw && yy >= by && yy < by + bh) continue;
+                for (int c = 0; c < 3; ++c) sum[c] += row[xx][c];
+                ++cnt;
+            }
+        }
+        if (cnt == 0) continue;
+        double meanB = sum[0] / cnt, meanG = sum[1] / cnt, meanR = sum[2] / cnt;
+        double e = meanG - std::max(meanB, meanR);
+        comps.push_back({bx, by, bx + bw, by + bh, e});
+    }
+    if (comps.empty()) return res;
+
+    std::stable_sort(comps.begin(), comps.end(), [](const Comp& a, const Comp& b) {
+        return a.y0 < b.y0;
+    });
+    std::vector<Comp> slots;
+    for (const auto& c : comps) {
+        bool merged = false;
+        for (auto& s : slots) {
+            int ox = std::min(s.x1, c.x1) - std::max(s.x0, c.x0);
+            int gap_y = std::max(s.y0, c.y0) - std::min(s.y1, c.y1);
+            if (ox >= 0.5 * std::min(s.x1 - s.x0, c.x1 - c.x0) && gap_y <= 18) {
+                s.x0 = std::min(s.x0, c.x0);
+                s.y0 = std::min(s.y0, c.y0);
+                s.x1 = std::max(s.x1, c.x1);
+                s.y1 = std::max(s.y1, c.y1);
+                s.e = std::max(s.e, c.e);
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) slots.push_back(c);
+    }
+
+    std::vector<double> cy(slots.size());
+    for (size_t i = 0; i < slots.size(); ++i) {
+        cy[i] = 0.5 * (slots[i].y0 + slots[i].y1);
+    }
+    std::vector<size_t> best;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        std::vector<size_t> band;
+        for (size_t j = 0; j < slots.size(); ++j) {
+            if (std::abs(cy[j] - cy[i]) <= 25.0) band.push_back(j);
+        }
+        if (band.size() > best.size()) best = band;
+    }
+    if (best.size() < 3) return res;
+    int ck = 0;
+    for (size_t idx : best) {
+        if (slots[idx].e >= 20.0) ++ck;
+    }
+    res.valid = true;
+    res.total = static_cast<int>(best.size());
+    res.check = ck;
+    res.question = res.total - ck;
+    return res;
+}
+
+// ---------------- reading order ----------------
+
+static std::vector<Spot> readingOrder(const std::vector<Spot>& spots) {
+    if (spots.size() <= 1) return spots;
+    std::vector<double> rs;
+    rs.reserve(spots.size());
+    for (const auto& s : spots) rs.push_back(s.r);
+    std::sort(rs.begin(), rs.end());
+    double tol = std::max(32.0, rs[rs.size() / 2]);
+
+    std::vector<Spot> byY = spots;
+    std::stable_sort(byY.begin(), byY.end(), [](const Spot& a, const Spot& b) {
+        return a.cy < b.cy;
+    });
+    struct Row {
+        double ymean;
+        std::vector<Spot> items;
+    };
+    std::vector<Row> rows;
+    for (const auto& s : byY) {
+        if (!rows.empty() && std::abs(s.cy - rows.back().ymean) <= tol) {
+            rows.back().items.push_back(s);
+            double sum = 0.0;
+            for (const auto& q : rows.back().items) sum += q.cy;
+            rows.back().ymean = sum / rows.back().items.size();
+        } else {
+            rows.push_back(Row{s.cy, {s}});
+        }
+    }
+    std::vector<Spot> out;
+    out.reserve(spots.size());
+    for (auto& row : rows) {
+        std::stable_sort(row.items.begin(), row.items.end(),
+                         [](const Spot& a, const Spot& b) { return a.cx < b.cx; });
+        out.insert(out.end(), row.items.begin(), row.items.end());
+    }
+    return out;
+}
+
+// ---------------- drawing ----------------
+
+static void drawNumber(cv::Mat& vis, int x, int y, int r, int n) {
+    const std::string txt = std::to_string(n);
+    const int font = cv::FONT_HERSHEY_SIMPLEX;
+    int h0 = 0;
+    cv::Size sz0 = cv::getTextSize(txt, font, 1.0, 3, &h0);
+    double target_h = std::max(16.0, 0.80 * r);
+    double fs = target_h / std::max(1.0, double(sz0.height));
+    int baseline = 0;
+    cv::Size sz = cv::getTextSize(txt, font, fs, 3, &baseline);
+    int orgx = roundInt(x - sz.width / 2.0);
+    int orgy = roundInt(y + sz.height / 2.0);
+    cv::putText(vis, txt, cv::Point(orgx, orgy), font, fs, cv::Scalar(20, 20, 20), 5, cv::LINE_AA);
+    cv::putText(vis, txt, cv::Point(orgx, orgy), font, fs, cv::Scalar(255, 255, 255), 2, cv::LINE_AA);
+}
+
+static cv::Mat drawRings(cv::Mat img, const DetectionResult& result,
+                         const std::vector<Spot>& drawList, bool white) {
+    const cv::Scalar color = white ? kWhiteRing : kRingColor;
+    const cv::Scalar glow = white ? cv::Scalar(25, 25, 25) : kRingColor;
+    const cv::Scalar inner = white ? cv::Scalar(255, 255, 255) : kRingInner;
+
+    cv::Mat vis = img.clone();
+    cv::Mat overlay = vis.clone();
+    struct C { int x, y, r; };
+    std::vector<C> circles;
+    for (const auto& s : drawList) {
+        circles.push_back({int(result.posAx + s.cx), int(result.posAy + s.cy), int(s.r)});
+        circles.push_back({int(result.posBx + s.cx), int(result.posBy + s.cy), int(s.r)});
+    }
+    for (const auto& c : circles) {
+        cv::circle(overlay, cv::Point(c.x, c.y), c.r, glow, P::RING_THICK + 8, cv::LINE_AA);
+    }
+    cv::addWeighted(overlay, 0.35, vis, 0.65, 0, vis);
+    for (const auto& c : circles) {
+        cv::circle(vis, cv::Point(c.x, c.y), c.r, color, P::RING_THICK, cv::LINE_AA);
+        int innerR = c.r - P::RING_THICK / 2 - 1;
+        int innerT = std::max(2, P::RING_THICK / 2 - 3);
+        if (innerR > 0) {
+            cv::circle(vis, cv::Point(c.x, c.y), innerR, inner, innerT, cv::LINE_AA);
+        }
+    }
+    std::vector<Spot> ordered = readingOrder(drawList);
+    for (size_t k = 0; k < ordered.size(); ++k) {
+        const Spot& s = ordered[k];
+        int xA = int(result.posAx + s.cx), yA = int(result.posAy + s.cy);
+        int xB = int(result.posBx + s.cx), yB = int(result.posBy + s.cy);
+        int r = int(s.r);
+        drawNumber(vis, xA, yA, r, int(k + 1));
+        drawNumber(vis, xB, yB, r, int(k + 1));
+    }
+    return vis;
+}
+
+static cv::Mat drawBoxes(cv::Mat img, const DetectionResult& result,
+                         const std::vector<Spot>& drawList, bool white) {
+    const cv::Scalar color = white ? kWhiteRing : kRingColor;
+    const cv::Scalar glow = white ? cv::Scalar(25, 25, 25) : kRingColor;
+    const cv::Scalar inner = white ? cv::Scalar(255, 255, 255) : kRingInner;
+
+    cv::Mat vis = img.clone();
+    cv::Mat overlay = vis.clone();
+    struct R { int x0, y0, x1, y1; };
+    std::vector<R> rects;
+    for (const auto& s : drawList) {
+        for (int which = 0; which < 2; ++which) {
+            int px = which == 0 ? result.posAx : result.posBx;
+            int py = which == 0 ? result.posAy : result.posBy;
+            rects.push_back({int(px + s.bx0 - P::BOX_PAD), int(py + s.by0 - P::BOX_PAD),
+                             int(px + s.bx1 + P::BOX_PAD), int(py + s.by1 + P::BOX_PAD)});
+        }
+    }
+    for (const auto& r : rects) {
+        cv::rectangle(overlay, cv::Point(r.x0, r.y0), cv::Point(r.x1, r.y1),
+                      glow, P::BOX_THICK + 8, cv::LINE_AA);
+    }
+    cv::addWeighted(overlay, 0.35, vis, 0.65, 0, vis);
+    for (const auto& r : rects) {
+        cv::rectangle(vis, cv::Point(r.x0, r.y0), cv::Point(r.x1, r.y1),
+                      color, P::BOX_THICK, cv::LINE_AA);
+        int d = std::max(2, P::BOX_THICK / 2 - 2);
+        cv::rectangle(vis, cv::Point(r.x0 + d, r.y0 + d), cv::Point(r.x1 - d, r.y1 - d),
+                      inner, std::max(2, P::BOX_THICK / 2 - 3), cv::LINE_AA);
+    }
+    std::vector<Spot> ordered = readingOrder(drawList);
+    for (size_t k = 0; k < ordered.size(); ++k) {
+        const Spot& s = ordered[k];
+        drawNumber(vis, int(result.posAx + s.cx), int(result.posAy + s.cy), int(s.r), int(k + 1));
+        drawNumber(vis, int(result.posBx + s.cx), int(result.posBy + s.cy), int(s.r), int(k + 1));
+    }
+    return vis;
+}
+
+// ---------------- end-to-end ----------------
+
+static bool decodeBytes(const std::vector<unsigned char>& bytes, cv::Mat& img, std::string& err) {
+    if (bytes.empty()) {
+        err = "空图片数据";
+        return false;
+    }
+    std::vector<uchar> buf(bytes.begin(), bytes.end());
+    img = cv::imdecode(buf, cv::IMREAD_COLOR);
+    if (img.empty()) {
+        err = "图片解码失败";
+        return false;
+    }
+    return true;
+}
+
+} // anonymous namespace
+
+// ---------------- public API ----------------
+
+DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
+    auto t0 = std::chrono::steady_clock::now();
+    DetectionResult res;
+    if (bgr.empty() || bgr.type() != CV_8UC3) {
+        res.error = "输入不是有效的 BGR 图片";
+        return res;
+    }
+    res.image = bgr.clone();
+
+    PanelSplit ps;
+    std::string err;
+    if (!findPanels(bgr, ps, err)) {
+        res.error = err;
+        return res;
+    }
+    res.panelA = ps.a;
+    res.panelB = ps.b;
+    const PanelRect& pA = ps.a;
+    const PanelRect& pB = ps.b;
+    cv::Mat A = bgr(cv::Rect(pA.x0, pA.y0, pA.x1 - pA.x0 + 1, pA.y1 - pA.y0 + 1)).clone();
+    cv::Mat B = bgr(cv::Rect(pB.x0, pB.y0, pB.x1 - pB.x0 + 1, pB.y1 - pB.y0 + 1)).clone();
+
+    Alignment al = alignPanels(A, B);
+    if (al.A.empty() || al.B.empty() || al.A.size() != al.B.size()) {
+        res.error = "画面对齐失败";
+        return res;
+    }
+    res.method = al.method;
+    res.info = al.info;
+
+    cv::Mat valid;
+    if (al.hasValid) {
+        valid = al.valid.clone();
+    } else {
+        valid = cv::Mat::ones(al.A.size(), CV_8UC1) * 255;
+    }
+    bool ovUsed = false;
+    cv::Mat ovA, ovB;
+    if (useOverlayMask) {
+        ovA = overlayMask(al.A);
+        ovB = overlayMask(al.B);
+        if (!ovA.empty()) {
+            valid.setTo(0, ovA);
+            ovUsed = true;
+        }
+        if (!ovB.empty()) {
+            valid.setTo(0, ovB);
+            ovUsed = true;
+        }
+    }
+    cv::Mat ovUnion;
+    if (!ovA.empty() || !ovB.empty()) {
+        ovUnion = cv::Mat::zeros(al.A.size(), CV_8UC1);
+        if (!ovA.empty()) cv::bitwise_or(ovUnion, ovA, ovUnion);
+        if (!ovB.empty()) cv::bitwise_or(ovUnion, ovB, ovUnion);
+    }
+
+    cv::Mat dE = computeDE(al.A, al.B, valid);
+    Thresholds th = adaptiveThresholds(dE, valid);
+    std::vector<Blob> blobs = detectCandidates(dE, valid, th.t_hi, th.t_lo);
+
+    cv::Mat edgeMap = cv::Mat::zeros(al.A.size(), CV_8UC1);
+    for (int which = 0; which < 2; ++which) {
+        cv::Mat g = grayOf(which == 0 ? al.A : al.B);
+        cv::Mat gb;
+        cv::GaussianBlur(g, gb, cv::Size(3, 3), 0.0);
+        cv::Mat edges;
+        cv::Canny(gb, edges, 40, 110);
+        cv::bitwise_or(edgeMap, edges, edgeMap);
+    }
+
+    std::vector<Group> groups = mergeBlobs(blobs, edgeMap, dE, th.t_lo);
+    const int Ha = al.A.rows, Wa = al.A.cols;
+    std::vector<Spot> spots;
+    spots.reserve(groups.size());
+    for (const auto& g : groups) {
+        Spot s;
+        if (!g.pts.empty()) {
+            std::vector<cv::Point2f> pf;
+            pf.reserve(g.pts.size());
+            for (const auto& pt : g.pts) pf.emplace_back((float)pt.x, (float)pt.y);
+            cv::Point2f center;
+            float radius = 0.0f;
+            cv::minEnclosingCircle(pf, center, radius);
+            s.cx = center.x;
+            s.cy = center.y;
+            s.r = std::max<double>(P::MIN_RADIUS, double(radius) + P::CIRCLE_MARGIN);
+        } else {
+            int w_ = g.x1 - g.x0 + 1, h_ = g.y1 - g.y0 + 1;
+            s.cx = (g.x0 + g.x1) / 2.0;
+            s.cy = (g.y0 + g.y1) / 2.0;
+            s.r = std::max<double>(P::MIN_RADIUS, 0.5 * std::max(w_, h_) + P::CIRCLE_MARGIN);
+        }
+        s.bx0 = g.x0; s.by0 = g.y0; s.bx1 = g.x1; s.by1 = g.y1;
+        s.peak = g.peak;
+        s.rawpx = g.rawpx;
+        s.parts = g.parts;
+        s.subtle = g.subtle;
+        s.small = g.small;
+        s.thin = g.thin;
+        s.existing = false;
+        if (!ovUnion.empty()) {
+            int xs0 = std::max(0, int(s.cx - s.r));
+            int xs1 = std::min(Wa, int(s.cx + s.r) + 1);
+            int ys0 = std::max(0, int(s.cy - s.r));
+            int ys1 = std::min(Ha, int(s.cy + s.r) + 1);
+            if (xs1 > xs0 && ys1 > ys0) {
+                cv::Mat roi = ovUnion(cv::Rect(xs0, ys0, xs1 - xs0, ys1 - ys0));
+                s.existing = cv::countNonZero(roi) >= P::EXIST_MIN_PX;
+            }
+        }
+        spots.push_back(s);
+    }
+
+    res.spots = std::move(spots);
+    res.posAx = pA.x0 + al.posAx;
+    res.posAy = pA.y0 + al.posAy;
+    res.posBx = pB.x0 + al.posBx;
+    res.posBy = pB.y0 + al.posBy;
+    res.t_hi = th.t_hi;
+    res.t_lo = th.t_lo;
+    res.noise_med = th.med;
+    res.noise_sigma = th.sigma;
+    res.overlay = ovUsed;
+    res.slots = readStatusSlots(bgr, pA.y0);
+    auto t1 = std::chrono::steady_clock::now();
+    res.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return res;
+}
+
+cv::Mat draw(cv::Mat img, const DetectionResult& result, bool drawAll, bool rectMode) {
+    std::vector<Spot> drawList;
+    for (const auto& s : result.spots) {
+        if (drawAll || !s.existing) drawList.push_back(s);
+    }
+    bool white = !drawAll; // default = new spots -> white rings
+    if (rectMode) return drawBoxes(std::move(img), result, drawList, white);
+    return drawRings(std::move(img), result, drawList, white);
+}
+
+bool encodeJpeg(const cv::Mat& bgr, std::vector<unsigned char>& out, int quality) {
+    std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, quality};
+    try {
+        return cv::imencode(".jpg", bgr, out, params);
+    } catch (...) {
+        return false;
+    }
+}
+
+AnnotateOutput annotateBuffer(const std::vector<unsigned char>& bytes,
+                              bool useOverlayMask,
+                              bool drawAll,
+                              bool rectMode) {
+    AnnotateOutput out;
+    cv::Mat img;
+    if (!decodeBytes(bytes, img, out.error)) return out;
+    DetectionResult res = detect(img, useOverlayMask);
+    if (!res.error.empty()) {
+        out.error = res.error;
+        out.result = std::move(res);
+        return out;
+    }
+    cv::Mat vis = draw(img, res, drawAll, rectMode);
+    std::vector<unsigned char> enc;
+    if (!encodeJpeg(vis, enc, 92)) {
+        out.error = "JPEG 编码失败";
+        out.result = std::move(res);
+        return out;
+    }
+    out.image = vis;
+    out.jpeg = std::move(enc);
+    out.result = std::move(res);
+    return out;
+}
+
+} // namespace spotdiff

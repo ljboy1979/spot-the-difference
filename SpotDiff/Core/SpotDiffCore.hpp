@@ -1,0 +1,128 @@
+//
+//  SpotDiffCore.hpp
+//  Pure C++/OpenCV port of spot_diff.py (v4).
+//  No Apple / Python dependencies: can be compiled and tested on desktop OpenCV too.
+//
+
+#pragma once
+
+#include <opencv2/core.hpp>
+#include <string>
+#include <vector>
+
+namespace spotdiff {
+
+struct Params {
+    // ---- detection constants (keep in sync with spot_diff.py) ----
+    static constexpr int    BLUR              = 3;
+    static constexpr int    OPEN_K            = 3;
+    static constexpr int    DILATE_K          = 13;
+    static constexpr int    MIN_RAW_PX        = 80;
+    static constexpr int    MIN_BOX_AREA      = 200;
+    static constexpr int    SMALL_MIN_PX      = 25;
+    static constexpr double SMALL_PEAK_X      = 1.5;
+    static constexpr int    THIN_MIN_PX       = 12;
+    static constexpr double THIN_PEAK_X       = 1.5;
+    static constexpr int    THIN_GAP_K        = 13;
+    static constexpr double THIN_SUPPORT_FRAC = 0.55;
+    static constexpr int    THIN_SUPPORT_MIN  = 50;
+    static constexpr int    MERGE_GAP         = 45;
+    static constexpr double MERGE_XOVR        = 0.50;
+    static constexpr double EDGE_OCC_FRAC     = 0.15;
+    static constexpr int    TINY_SIDE         = 20;
+    static constexpr int    TINY_SIDE_STRICT  = 16;
+    static constexpr double MID_K             = 0.72;
+    static constexpr int    MID_MIN_AREA      = 110;
+    static constexpr int    MID_CLOSE_K       = 9;
+    static constexpr double MID_COVER_FRAC    = 0.15;
+    static constexpr int    MID_EDGE_PAD      = 2;
+    static constexpr int    GAP_DIRECT        = 24;
+    static constexpr double BAND_QUIET_FRAC   = 0.12;
+    static constexpr int    CIRCLE_MARGIN     = 12;
+    static constexpr int    BOX_PAD           = 12;
+    static constexpr int    BOX_THICK         = 10;
+    static constexpr int    MIN_RADIUS        = 42;
+    static constexpr int    RING_THICK        = 13;
+    static constexpr int    EXIST_MIN_PX      = 200;
+
+    static constexpr double K_HI              = 8.0;
+    static constexpr double K_LO              = 3.0;
+    static constexpr double T_HI_MIN          = 12.0;
+    static constexpr double T_HI_MAX          = 40.0;
+    static constexpr double T_LO_MIN          = 6.0;
+    static constexpr double T_LO_MAX          = 12.0;
+    static constexpr int    SUBTLE_ERODE      = 9;
+    static constexpr int    SUBTLE_MIN_PX     = 120;
+    static constexpr double SHIFT_OK_FRAC     = 0.07;
+
+    static constexpr int    OVERLAY_E         = 40;
+    static constexpr int    OVERLAY_G         = 180;
+    static constexpr int    OVERLAY_MIN_PX    = 1500;
+    static constexpr int    OVERLAY_DILATE    = 17;
+};
+
+struct Spot {
+    double cx = 0.0;
+    double cy = 0.0;
+    double r = 42.0;
+    int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0; // inclusive diff pixel bbox
+    double peak = 0.0;
+    int rawpx = 0;
+    int parts = 1;
+    bool subtle = false;
+    bool small = false;
+    bool thin = false;
+    bool existing = false;
+};
+
+struct Slots {
+    bool valid = false;
+    int total = 0;
+    int check = 0;
+    int question = 0;
+};
+
+struct PanelRect {
+    int y0 = 0, y1 = -1, x0 = 0, x1 = -1;
+};
+
+struct DetectionResult {
+    cv::Mat image;                 // original decoded BGR image
+    std::vector<Spot> spots;       // all detected differences (existing + new)
+    std::string method;            // shift / homography / affine
+    std::string info;              // human readable alignment info
+    double t_hi = 0.0, t_lo = 0.0;
+    double noise_med = 0.0, noise_sigma = 0.0;
+    bool overlay = false;
+    Slots slots;
+    PanelRect panelA, panelB;
+    int posAx = 0, posAy = 0, posBx = 0, posBy = 0;
+    double ms = 0.0;
+    std::string error;
+};
+
+struct AnnotateOutput {
+    cv::Mat image;                 // annotated BGR image (empty on failure)
+    std::vector<unsigned char> jpeg; // annotated JPEG bytes (empty on failure)
+    DetectionResult result;
+    std::string error;
+};
+
+// Full pipeline on an already decoded BGR 8-bit image.
+DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask = true);
+
+// Draw rings (default) or rectangle boxes around spots.
+// drawAll=false -> only spots not already circled on the original screenshot (white).
+// drawAll=true  -> all spots in green (legacy --all behaviour).
+cv::Mat draw(cv::Mat img, const DetectionResult& result, bool drawAll, bool rectMode);
+
+// Decode (via cv::imdecode) -> detect -> draw -> JPEG encode.
+AnnotateOutput annotateBuffer(const std::vector<unsigned char>& bytes,
+                              bool useOverlayMask,
+                              bool drawAll,
+                              bool rectMode);
+
+// Encode helper.
+bool encodeJpeg(const cv::Mat& bgr, std::vector<unsigned char>& out, int quality = 92);
+
+} // namespace spotdiff
