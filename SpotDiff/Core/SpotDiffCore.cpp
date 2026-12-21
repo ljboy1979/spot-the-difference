@@ -1082,6 +1082,12 @@ static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
             return bandHasContent(x0, x1, y0, y1, gap_x);
         }
         if (gap_x > 0 && gap_y > 0) {
+            // 同一根细长差异（如桌面画笔）被低对比笔杆切成两段时，弱阈值连通是强证据；
+            // 允许两个 tiny 碎片跨越比普通几何合并更大的间隙，但仍排除已明确连到其他块的碎片。
+            if (tiny(ai) && tiny(bi) && weakConnected(ai, bi) && dist <= mergeGap * 2.0 &&
+                !tinyForeign(ai, bi) && !tinyForeign(bi, ai)) {
+                return true;
+            }
             if (dist <= gapDirect && diagAligned(ai, bi)) return true;
             if ((tiny(ai) || tiny(bi)) && dist <= mergeGap &&
                 ((tiny(ai) && tiny(bi)) || std::min(gap_x, gap_y) <= gapDirect * 0.5) &&
