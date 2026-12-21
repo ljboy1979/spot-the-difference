@@ -34,7 +34,7 @@ jobs:
           xcodebuild \
             -project SpotDiff.xcodeproj \
             -scheme SpotDiff \
-            -configuration Debug \
+            -configuration Release \
             -destination "id=${{ steps.sim.outputs.udid }}" \
             -derivedDataPath "$RUNNER_TEMP/ddios" \
             CODE_SIGNING_ALLOWED=NO \
