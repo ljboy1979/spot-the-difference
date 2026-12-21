@@ -44,6 +44,7 @@ struct Params {
     static constexpr int    MIN_RADIUS        = 42;
     static constexpr int    RING_THICK        = 13;
     static constexpr int    EXIST_MIN_PX      = 200;
+    static constexpr double EXIST_MIN_RATIO   = 0.10;
 
     static constexpr double K_HI              = 8.0;
     static constexpr double K_LO              = 3.0;

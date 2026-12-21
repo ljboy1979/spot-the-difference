@@ -1513,7 +1513,9 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
             int ys1 = std::min(Ha, int(s.cy + s.r) + 1);
             if (xs1 > xs0 && ys1 > ys0) {
                 cv::Mat roi = ovUnion(cv::Rect(xs0, ys0, xs1 - xs0, ys1 - ys0));
-                s.existing = cv::countNonZero(roi) >= P::EXIST_MIN_PX;
+                int ovPx = cv::countNonZero(roi);
+                double ovRatio = double(ovPx) / double(roi.cols * roi.rows);
+                s.existing = ovPx >= P::EXIST_MIN_PX && ovRatio >= P::EXIST_MIN_RATIO;
             }
         }
         spots.push_back(s);
