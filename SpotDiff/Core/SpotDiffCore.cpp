@@ -159,6 +159,8 @@ static bool findPanels(const cv::Mat& img, PanelSplit& out, std::string& err) {
         int s0 = pr.first, e0 = pr.second, top = s0;
         for (const auto& ar : attach) {
             if (mainSet.count(ar) || ar.second >= top) continue;
+            // 上一面板已向下扩展到的片段属于上一面板，不能被下一面板的顶部回填抢走。
+            if (!panels.empty() && ar.second <= panels.back().second) continue;
             if (top - ar.second - 1 > 60) break;
             top = ar.first;
         }
@@ -166,6 +168,23 @@ static bool findPanels(const cv::Mat& img, PanelSplit& out, std::string& err) {
         int bot = e0;
         while (bot + 1 < H && rowstd[bot + 1] > 20.0) ++bot;
         panels.emplace_back(top, bot);
+    }
+    if (panels.size() == 2 && panels[1].first <= panels[0].second) {
+        // 兜底：两块面板重叠时，在两个主锚点之间找最低对比分隔带切开，避免 B 包含 A 导致零差异。
+        const int aAnchorB = runs[0].second;
+        const int bAnchorT = runs[1].first;
+        if (bAnchorT > aAnchorB) {
+            int cut = aAnchorB;
+            double best = rowstd[aAnchorB];
+            for (int y = aAnchorB + 1; y <= bAnchorT; ++y) {
+                if (rowstd[y] < best) {
+                    best = rowstd[y];
+                    cut = y;
+                }
+            }
+            panels[0].second = cut;
+            panels[1].first = cut + 1;
+        }
     }
 
     const int a0 = panels[0].first, a1 = panels[0].second;
