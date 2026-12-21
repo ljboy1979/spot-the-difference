@@ -550,6 +550,24 @@ static cv::Mat overlayHalo(const cv::Mat& raw) {
     return out;
 }
 
+// 覆盖层原始像素 → 描边 + 被封闭绿圈围住的内部区域（与 spot_diff.py overlay_filled 一致）。
+// 闭运算弥合抗锯齿/压缩断口，再按轮廓层级填充内孔；用于判断候选中心是否落在已有绿圈内部。
+static cv::Mat overlayFilled(const cv::Mat& raw) {
+    cv::Mat closed;
+    cv::morphologyEx(raw, closed, cv::MORPH_CLOSE, ellipseKernel(P::OVERLAY_CLOSE_K));
+    cv::Mat cc = closed.clone();
+    std::vector<std::vector<cv::Point>> contours;
+    std::vector<cv::Vec4i> hierarchy;
+    cv::findContours(cc, contours, hierarchy, cv::RETR_CCOMP, cv::CHAIN_APPROX_SIMPLE);
+    cv::Mat out = closed.clone();
+    for (size_t i = 0; i < contours.size(); ++i) {
+        if (!hierarchy.empty() && hierarchy[i][3] != -1) {
+            cv::drawContours(out, contours, static_cast<int>(i), cv::Scalar(255), cv::FILLED);
+        }
+    }
+    return out;
+}
+
 static cv::Mat computeDE(const cv::Mat& Aa, const cv::Mat& Ba, const cv::Mat& usable) {
     cv::Mat X, Y;
     blur3(Aa, X);
@@ -1457,6 +1475,7 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
     cv::Mat validStat = valid.clone();   // 噪声统计/阈值估计用：避开整条覆盖层晕边带
     bool ovUsed = false;
     cv::Mat ovUnion;
+    cv::Mat ovFillUnion;
     if (useOverlayMask) {
         for (int which = 0; which < 2; ++which) {
             cv::Mat raw = overlayRaw(which == 0 ? al.A : al.B);
@@ -1468,6 +1487,9 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
             validStat.setTo(0, halo);
             if (ovUnion.empty()) ovUnion = halo.clone();
             else cv::bitwise_or(ovUnion, halo, ovUnion);
+            cv::Mat filled = overlayFilled(raw);
+            if (ovFillUnion.empty()) ovFillUnion = filled.clone();
+            else cv::bitwise_or(ovFillUnion, filled, ovFillUnion);
             ovUsed = true;
         }
     }
@@ -1550,6 +1572,11 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
                 int ovPx = cv::countNonZero(roi);
                 double ovRatio = double(ovPx) / double(roi.cols * roi.rows);
                 s.existing = ovPx >= P::EXIST_MIN_PX && ovRatio >= P::EXIST_MIN_RATIO;
+            }
+            if (!s.existing && !ovFillUnion.empty()) {
+                int xi = std::min(Wa - 1, std::max(0, static_cast<int>(std::lround(s.cx))));
+                int yi = std::min(Ha - 1, std::max(0, static_cast<int>(std::lround(s.cy))));
+                if (ovFillUnion.at<uchar>(yi, xi) > 0) s.existing = true;   // 候选中心落在已有绿圈内部
             }
         }
         spots.push_back(s);

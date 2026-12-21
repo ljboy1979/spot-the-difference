@@ -62,6 +62,7 @@ struct Params {
     static constexpr int    OVERLAY_DILATE    = 17;
     static constexpr int    OVERLAY_VALID_DILATE = 5;
     static constexpr double GHOST_HALO_FRAC   = 0.85;
+    static constexpr int    OVERLAY_CLOSE_K   = 5;   // 闭合绿圈描边小缺口的闭运算核；闭合后取内孔 = 绿圈包围区域
 };
 
 struct Spot {
