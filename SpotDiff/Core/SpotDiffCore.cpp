@@ -524,25 +524,237 @@ static Alignment alignPanels(const cv::Mat& A, const cv::Mat& B) {
 
 // ---------------- 3. overlay & dE ----------------
 
-// 亮绿色覆盖层的原始像素（未膨胀）；无覆盖层返回空 Mat
-static cv::Mat overlayRaw(const cv::Mat& panel) {
+struct Ring {
+    double cx = 0.0, cy = 0.0, r = 0.0;
+};
+
+struct RingCover {
+    double gf = 0.0, cf = 0.0;
+    int vis = 0;
+};
+
+struct RingCand {
+    double s = 0.0, cx = 0.0, cy = 0.0, rad = 0.0;
+};
+
+struct RingScored {
+    double cx = 0.0, cy = 0.0, rad = 0.0, s = 0.0, gf = 0.0, cf = 0.0;
+};
+
+struct RingTables {
+    double cs[72];
+    double sn[72];
+    RingTables() {
+        for (int k = 0; k < 72; ++k) {
+            double a = 2.0 * CV_PI * k / 72.0;
+            cs[k] = std::cos(a);
+            sn[k] = std::sin(a);
+        }
+    }
+};
+
+static const RingTables& ringTables() {
+    static const RingTables t;
+    return t;
+}
+
+static const double kRingDr[5] = {-3.0, -1.0, 0.0, 1.0, 3.0};
+
+// 原画绿圈像素特征：白芯（亮且偏白）/ 绿晕（高饱和亮绿）
+static void ringMasks(const cv::Mat& panel, cv::Mat& core, cv::Mat& glow) {
     const int h = panel.rows, w = panel.cols;
-    cv::Mat m = cv::Mat::zeros(h, w, CV_8UC1);
-    int count = 0;
+    core = cv::Mat::zeros(h, w, CV_8UC1);
+    glow = cv::Mat::zeros(h, w, CV_8UC1);
     for (int y = 0; y < h; ++y) {
         const cv::Vec3b* row = panel.ptr<cv::Vec3b>(y);
-        uchar* mrow = m.ptr<uchar>(y);
+        uchar* cr = core.ptr<uchar>(y);
+        uchar* gr = glow.ptr<uchar>(y);
         for (int x = 0; x < w; ++x) {
-            int b = row[x][0], g = row[x][1], r = row[x][2];
-            int e = g - std::max(r, b);
-            if (e > P::OVERLAY_E && g > P::OVERLAY_G) {
-                mrow[x] = 255;
-                ++count;
+            const int b = row[x][0], g = row[x][1], r = row[x][2];
+            const int mn_rb = std::min(r, b);
+            if (g >= P::RING_CORE_G && r >= P::RING_CORE_R && b >= P::RING_CORE_B &&
+                (g - mn_rb) <= P::RING_CORE_CHROMA) {
+                cr[x] = 1;
+            }
+            if ((g - std::max(r, b)) >= P::RING_GLOW_E && g >= P::RING_GLOW_G) {
+                gr[x] = 1;
             }
         }
     }
-    if (count < P::OVERLAY_MIN_PX) return cv::Mat();
+}
+
+static const std::vector<cv::Mat>& ringTemplates() {
+    static const std::vector<cv::Mat> tpls = []() {
+        std::vector<cv::Mat> v(P::RING_R_MAX - P::RING_R_MIN + 1);
+        for (int r = P::RING_R_MIN; r <= P::RING_R_MAX; ++r) {
+            const int R = 2 * r + 11;
+            cv::Mat tpl = cv::Mat::zeros(R, R, CV_32F);
+            cv::circle(tpl, cv::Point(R / 2, R / 2), r, cv::Scalar(1.0), 2);
+            cv::GaussianBlur(tpl, tpl, cv::Size(3, 3), 0.8);
+            v[r - P::RING_R_MIN] = tpl;
+        }
+        return v;
+    }();
+    return tpls;
+}
+
+static RingCover ringCover(const cv::Mat& core, const cv::Mat& glow,
+                           double cx, double cy, double rad) {
+    const int h = core.rows, w = core.cols;
+    const RingTables& tb = ringTables();
+    int vis = 0, gc = 0, cc = 0;
+    for (int k = 0; k < 72; ++k) {
+        bool hit = false, og = false, oc = false;
+        for (int di = 0; di < 5; ++di) {
+            const double rr = rad + kRingDr[di];
+            const int x = static_cast<int>(std::nearbyint(cx + rr * tb.cs[k]));
+            const int y = static_cast<int>(std::nearbyint(cy + rr * tb.sn[k]));
+            if (x >= 0 && x < w && y >= 0 && y < h) {
+                hit = true;
+                if (glow.at<uchar>(y, x)) og = true;
+                if (core.at<uchar>(y, x)) oc = true;
+            }
+        }
+        if (hit) {
+            ++vis;
+            if (og) ++gc;
+            if (oc) ++cc;
+        }
+    }
+    RingCover cv;
+    cv.vis = vis;
+    if (vis > 0) {
+        cv.gf = double(gc) / double(vis);
+        cv.cf = double(cc) / double(vis);
+    }
+    return cv;
+}
+
+// 几何识别原画绿色描边圈：白芯圆环模板匹配 + 圆周白芯/绿晕覆盖率验证，
+// 与自然同色背景（亮绿天空/草叶/衣服）及纯白 App 标注圈区分。
+static std::vector<Ring> overlayRings(const cv::Mat& panel) {
+    std::vector<Ring> out;
+    const int h = panel.rows, w = panel.cols;
+    if (w < 16 || h < 16) return out;
+    cv::Mat core, glow;
+    ringMasks(panel, core, glow);
+    const double sc = P::RING_SCALE;
+    const int pad = P::RING_PAD;
+    cv::Mat coreF;
+    core.convertTo(coreF, CV_32F);
+    cv::Mat cs;
+    cv::resize(coreF, cs, cv::Size(), sc, sc, cv::INTER_AREA);
+    cv::Mat csp;
+    cv::copyMakeBorder(cs, csp, pad, pad, pad, pad, cv::BORDER_CONSTANT, cv::Scalar(0));
+    const auto& tpls = ringTemplates();
+
+    std::vector<RingCand> cands;
+    const cv::Mat ones5 = cv::Mat::ones(5, 5, CV_8UC1);
+    for (int r = P::RING_R_MIN; r <= P::RING_R_MAX; ++r) {
+        const cv::Mat& tpl = tpls[r - P::RING_R_MIN];
+        cv::Mat res;
+        cv::matchTemplate(csp, tpl, res, cv::TM_CCORR_NORMED);
+        // 只取局部峰值，避免阈值上方整片平台/光晕像素都进候选
+        cv::Mat locMax;
+        cv::dilate(res, locMax, ones5);
+        const int off = tpl.rows / 2;
+        for (int y = 0; y < res.rows; ++y) {
+            const float* rrow = res.ptr<float>(y);
+            const float* lrow = locMax.ptr<float>(y);
+            for (int x = 0; x < res.cols; ++x) {
+                const float s = rrow[x];
+                if (s >= P::RING_CAND_MIN && s >= lrow[x] - 1e-6f) {
+                    RingCand c;
+                    c.s = s;
+                    c.cx = (x - pad + off) / sc;
+                    c.cy = (y - pad + off) / sc;
+                    c.rad = r / sc;
+                    cands.push_back(c);
+                }
+            }
+        }
+    }
+    std::stable_sort(cands.begin(), cands.end(),
+                     [](const RingCand& a, const RingCand& b) { return a.s > b.s; });
+    std::vector<RingCand> picked;
+    for (const auto& c : cands) {
+        if (c.rad < 32.0 || c.rad > 112.0) continue;
+        bool suppressed = false;
+        for (const auto& p : picked) {
+            const double dx = c.cx - p.cx, dy = c.cy - p.cy;
+            if (dx * dx + dy * dy < P::RING_NMS_DIST * P::RING_NMS_DIST &&
+                std::fabs(c.rad - p.rad) < 8.0) {
+                suppressed = true;
+                break;
+            }
+        }
+        if (!suppressed) picked.push_back(c);
+    }
+
+    std::vector<RingScored> rings;
+    for (const auto& c : picked) {
+        if (c.s < P::RING_SCORE_MIN) continue;
+        const RingCover cv0 = ringCover(core, glow, c.cx, c.cy, c.rad);
+        if (cv0.vis < 8 || cv0.cf < 0.40 || cv0.gf < 0.05) continue;
+        if (cv0.cf >= P::RING_CORE_FRAC && cv0.gf >= P::RING_GLOW_FRAC) {
+            rings.push_back({c.cx, c.cy, c.rad, c.s, cv0.gf, cv0.cf});
+            continue;
+        }
+        // 候选圆心/半径在半分辨率下略有 ±1 像素量化误差：小范围精修，避免阈值边缘抖动
+        bool hasBest = false;
+        double bestVal = 0.0, bestGf = 0.0, bestCf = 0.0, bestCx = 0.0, bestCy = 0.0, bestRad = 0.0;
+        const int offs[3] = {-2, 0, 2};
+        for (int ddx : offs) {
+            for (int ddy : offs) {
+                for (int ddr : offs) {
+                    const RingCover cv = ringCover(core, glow, c.cx + ddx, c.cy + ddy, c.rad + ddr);
+                    if (cv.vis < 8) continue;
+                    const double val = cv.cf + 0.35 * cv.gf;
+                    if (!hasBest || val > bestVal) {
+                        hasBest = true;
+                        bestVal = val; bestGf = cv.gf; bestCf = cv.cf;
+                        bestCx = c.cx + ddx; bestCy = c.cy + ddy; bestRad = c.rad + ddr;
+                    }
+                }
+            }
+        }
+        if (!hasBest) continue;
+        if (bestCf >= P::RING_CORE_FRAC && bestGf >= P::RING_GLOW_FRAC) {
+            rings.push_back({bestCx, bestCy, bestRad, c.s, bestGf, bestCf});
+        }
+    }
+    // 同心候选优先保留圆周覆盖率更高的真实外圈（避免脸部白眼睛凑出的内圈压过真圈）
+    std::stable_sort(rings.begin(), rings.end(), [](const RingScored& a, const RingScored& b) {
+        return (a.cf + 0.5 * a.gf) > (b.cf + 0.5 * b.gf);
+    });
+    std::vector<Ring> finalRings;
+    for (const auto& t : rings) {
+        bool merged = false;
+        for (const auto& f : finalRings) {
+            const double dx = t.cx - f.cx, dy = t.cy - f.cy;
+            if (dx * dx + dy * dy < P::RING_MERGE_DIST * P::RING_MERGE_DIST) {
+                merged = true;
+                break;
+            }
+        }
+        if (!merged) finalRings.push_back({t.cx, t.cy, t.rad});
+    }
+    out.swap(finalRings);
+    return out;
+}
+
+static cv::Mat ringsToRaw(cv::Size size, const std::vector<Ring>& rings) {
+    if (rings.empty()) return cv::Mat();
+    cv::Mat m = cv::Mat::zeros(size, CV_8UC1);
+    for (const auto& r : rings) {
+        cv::circle(m, cv::Point(roundInt(r.cx), roundInt(r.cy)), roundInt(r.r), cv::Scalar(255), P::RING_STROKE);
+    }
     return m;
+}
+
+// 亮绿色覆盖层 → 几何识别出的绿圈描边 mask（未膨胀）；无绿圈返回空 Mat
+static cv::Mat overlayRaw(const cv::Mat& panel) {
+    return ringsToRaw(panel.size(), overlayRings(panel));
 }
 
 // 覆盖层晕边带：原始像素膨胀 OVERLAY_DILATE（用于已圈出分类/鬼影过滤/统计避让）
@@ -1615,12 +1827,15 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
     cv::Mat validStat = valid.clone();   // 噪声统计/阈值估计用：避开整条覆盖层晕边带
     bool ovUsed = false;
     cv::Mat ovUnion;
-    cv::Mat ovFillUnion;
     cv::Mat ovRawUnion;
+    std::vector<Ring> ovRingsUnion;
     if (useOverlayMask) {
         for (int which = 0; which < 2; ++which) {
-            cv::Mat raw = overlayRaw(which == 0 ? al.A : al.B);
-            if (raw.empty()) continue;
+            const cv::Mat& panel = which == 0 ? al.A : al.B;
+            std::vector<Ring> rings = overlayRings(panel);
+            if (rings.empty()) continue;
+            ovRingsUnion.insert(ovRingsUnion.end(), rings.begin(), rings.end());
+            cv::Mat raw = ringsToRaw(panel.size(), rings);
             if (ovRawUnion.empty()) ovRawUnion = raw.clone();
             else cv::bitwise_or(ovRawUnion, raw, ovRawUnion);
             cv::Mat mValid;
@@ -1630,9 +1845,6 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
             validStat.setTo(0, halo);
             if (ovUnion.empty()) ovUnion = halo.clone();
             else cv::bitwise_or(ovUnion, halo, ovUnion);
-            cv::Mat filled = overlayFilled(raw);
-            if (ovFillUnion.empty()) ovFillUnion = filled.clone();
-            else cv::bitwise_or(ovFillUnion, filled, ovFillUnion);
             ovUsed = true;
         }
     }
@@ -1676,6 +1888,21 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
         }
         groups.swap(kept);
     }
+    // 扁平淡弱细线是 1px 对齐/压缩留下的长水平边残差，非真实目标
+    {
+        std::vector<Group> kept;
+        kept.reserve(groups.size());
+        for (const auto& g : groups) {
+            const int gw = g.x1 - g.x0 + 1;
+            const int gh = std::max(1, g.y1 - g.y0 + 1);
+            if (g.thin && double(gw) >= P::THIN_FLAT_ASPECT * double(gh) &&
+                g.peak < P::THIN_FLAT_PEAK_X * th.t_hi) {
+                continue;
+            }
+            kept.push_back(g);
+        }
+        groups.swap(kept);
+    }
     const int Ha = al.A.rows, Wa = al.A.cols;
     std::vector<Spot> spots;
     spots.reserve(groups.size());
@@ -1705,7 +1932,18 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
         s.small = g.small;
         s.thin = g.thin;
         s.existing = false;
-        if (!ovUnion.empty()) {
+        if (!ovRingsUnion.empty()) {     // 候选中心落在原画已圈出绿圈圆盘内 → 老差异
+            for (const auto& ring : ovRingsUnion) {
+                const double dx = s.cx - ring.cx, dy = s.cy - ring.cy;
+                const double reach = ring.r + P::EXIST_MARGIN;
+                if (dx * dx + dy * dy <= reach * reach) {
+                    s.existing = true;
+                    break;
+                }
+            }
+        }
+        if (!s.existing && !ovUnion.empty() && g.rawpx < P::EXIST_NOISE_PX) {
+            // 极弱碎噪声（圈边/对齐残差）贴近绿圈时仍按邻近描边重叠兜底压掉，避免多出假红圈
             int xs0 = std::max(0, int(s.cx - s.r));
             int xs1 = std::min(Wa, int(s.cx + s.r) + 1);
             int ys0 = std::max(0, int(s.cy - s.r));
@@ -1715,11 +1953,6 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
                 int ovPx = cv::countNonZero(roi);
                 double ovRatio = double(ovPx) / double(roi.cols * roi.rows);
                 s.existing = ovPx >= P::EXIST_MIN_PX && ovRatio >= P::EXIST_MIN_RATIO;
-            }
-            if (!s.existing && !ovFillUnion.empty()) {
-                int xi = std::min(Wa - 1, std::max(0, static_cast<int>(std::lround(s.cx))));
-                int yi = std::min(Ha - 1, std::max(0, static_cast<int>(std::lround(s.cy))));
-                if (ovFillUnion.at<uchar>(yi, xi) > 0) s.existing = true;   // 候选中心落在已有绿圈内部
             }
         }
         spots.push_back(s);

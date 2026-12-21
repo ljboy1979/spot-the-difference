@@ -26,6 +26,8 @@ struct Params {
     static constexpr int    THIN_GAP_K        = 13;
     static constexpr double THIN_SUPPORT_FRAC = 0.55;
     static constexpr int    THIN_SUPPORT_MIN  = 50;
+    static constexpr double THIN_FLAT_ASPECT  = 3.0;
+    static constexpr double THIN_FLAT_PEAK_X  = 1.65;
     static constexpr int    MERGE_GAP         = 45;
     static constexpr double MERGE_XOVR        = 0.50;
     static constexpr double EDGE_OCC_FRAC     = 0.15;
@@ -45,6 +47,27 @@ struct Params {
     static constexpr int    RING_THICK        = 13;
     static constexpr int    EXIST_MIN_PX      = 200;
     static constexpr double EXIST_MIN_RATIO   = 0.10;
+    static constexpr int    EXIST_NOISE_PX    = 25;
+    static constexpr double EXIST_MARGIN      = 20.0;
+
+    // 原画绿圈几何识别（白芯圆环模板 + 圆周白芯/绿晕覆盖率），与 spot_diff.py 保持同源
+    static constexpr int    RING_CORE_G       = 232;
+    static constexpr int    RING_CORE_R       = 195;
+    static constexpr int    RING_CORE_B       = 180;
+    static constexpr int    RING_CORE_CHROMA  = 70;
+    static constexpr int    RING_GLOW_E       = 38;
+    static constexpr int    RING_GLOW_G       = 210;
+    static constexpr double RING_SCALE        = 0.5;
+    static constexpr int    RING_R_MIN        = 16;
+    static constexpr int    RING_R_MAX        = 56;
+    static constexpr int    RING_PAD          = 64;
+    static constexpr double RING_SCORE_MIN    = 0.34;
+    static constexpr double RING_CAND_MIN     = 0.34;
+    static constexpr double RING_CORE_FRAC    = 0.65;
+    static constexpr double RING_GLOW_FRAC    = 0.12;
+    static constexpr double RING_NMS_DIST     = 22.0;
+    static constexpr double RING_MERGE_DIST   = 30.0;
+    static constexpr int    RING_STROKE       = 11;
 
     static constexpr double K_HI              = 8.0;
     static constexpr double K_LO              = 3.0;
