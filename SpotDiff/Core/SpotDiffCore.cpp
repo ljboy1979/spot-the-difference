@@ -522,7 +522,8 @@ static Alignment alignPanels(const cv::Mat& A, const cv::Mat& B) {
 
 // ---------------- 3. overlay & dE ----------------
 
-static cv::Mat overlayMask(const cv::Mat& panel) {
+// 亮绿色覆盖层的原始像素（未膨胀）；无覆盖层返回空 Mat
+static cv::Mat overlayRaw(const cv::Mat& panel) {
     const int h = panel.rows, w = panel.cols;
     cv::Mat m = cv::Mat::zeros(h, w, CV_8UC1);
     int count = 0;
@@ -539,8 +540,13 @@ static cv::Mat overlayMask(const cv::Mat& panel) {
         }
     }
     if (count < P::OVERLAY_MIN_PX) return cv::Mat();
+    return m;
+}
+
+// 覆盖层晕边带：原始像素膨胀 OVERLAY_DILATE（用于已圈出分类/鬼影过滤/统计避让）
+static cv::Mat overlayHalo(const cv::Mat& raw) {
     cv::Mat out;
-    cv::dilate(m, out, ellipseKernel(P::OVERLAY_DILATE));
+    cv::dilate(raw, out, ellipseKernel(P::OVERLAY_DILATE));
     return out;
 }
 
@@ -1157,12 +1163,19 @@ static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
 
 static Slots readStatusSlots(const cv::Mat& img, int a0) {
     Slots res;
-    int y0 = std::max(0, a0 - 220);
-    int y1 = std::min(img.rows, a0 + 110); // 槽位行可能紧贴面板 A，甚至被算进画面上沿，上下留足余量
+    // 槽位尺寸阈值按画面宽度归一（基准 1279），避免高分辨率截图字形超出固定像素上限而整体漏识
+    const double sc = std::max(0.5, std::min(2.5, img.cols / 1279.0));
+    int y0 = std::max(0, a0 - int(220 * sc));
+    int y1 = std::min(img.rows, a0 + int(110 * sc)); // 槽位行可能紧贴面板 A，甚至被算进画面上沿，上下留足余量
     if (y1 <= y0) return res;
     cv::Mat reg = img(cv::Rect(0, y0, img.cols, y1 - y0));
     const int Hr = reg.rows, Wr = reg.cols;
     if (Hr < 20 || Wr < 20) return res;
+    const double amin = 55.0 * sc * sc, amax = 900.0 * sc * sc;
+    const double dmin = 7.0 * sc, dmax = 60.0 * sc;
+    const int pad = int(std::lround(9 * sc));
+    const double maxGapY = 18 * sc;
+    const double rowTol = 25 * sc;
 
     cv::Mat wm = cv::Mat::zeros(Hr, Wr, CV_8UC1);
     for (int y = 0; y < Hr; ++y) {
@@ -1186,9 +1199,9 @@ static Slots readStatusSlots(const cv::Mat& img, int a0) {
         int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
         int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
         int area = stats.at<int>(i, cv::CC_STAT_AREA);
-        if (!(area >= 55 && area <= 900 && bw >= 7 && bw <= 60 && bh >= 7 && bh <= 60)) continue;
-        int x0e = std::max(0, bx - 9), x1e = std::min(Wr, bx + bw + 9);
-        int y0e = std::max(0, by - 9), y1e = std::min(Hr, by + bh + 9);
+        if (!(area >= amin && area <= amax && bw >= dmin && bw <= dmax && bh >= dmin && bh <= dmax)) continue;
+        int x0e = std::max(0, bx - pad), x1e = std::min(Wr, bx + bw + pad);
+        int y0e = std::max(0, by - pad), y1e = std::min(Hr, by + bh + pad);
         double sum[3] = {0, 0, 0};
         long long cnt = 0;
         for (int yy = y0e; yy < y1e; ++yy) {
@@ -1215,7 +1228,7 @@ static Slots readStatusSlots(const cv::Mat& img, int a0) {
         for (auto& s : slots) {
             int ox = std::min(s.x1, c.x1) - std::max(s.x0, c.x0);
             int gap_y = std::max(s.y0, c.y0) - std::min(s.y1, c.y1);
-            if (ox >= 0.5 * std::min(s.x1 - s.x0, c.x1 - c.x0) && gap_y <= 18) {
+            if (ox >= 0.5 * std::min(s.x1 - s.x0, c.x1 - c.x0) && gap_y <= maxGapY) {
                 s.x0 = std::min(s.x0, c.x0);
                 s.y0 = std::min(s.y0, c.y0);
                 s.x1 = std::max(s.x1, c.x1);
@@ -1236,7 +1249,7 @@ static Slots readStatusSlots(const cv::Mat& img, int a0) {
     for (size_t i = 0; i < slots.size(); ++i) {
         std::vector<size_t> band;
         for (size_t j = 0; j < slots.size(); ++j) {
-            if (std::abs(cy[j] - cy[i]) <= 25.0) band.push_back(j);
+            if (std::abs(cy[j] - cy[i]) <= rowTol) band.push_back(j);
         }
         if (band.size() > best.size()) best = band;
     }
@@ -1441,29 +1454,26 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
     } else {
         valid = cv::Mat::ones(al.A.size(), CV_8UC1) * 255;
     }
+    cv::Mat validStat = valid.clone();   // 噪声统计/阈值估计用：避开整条覆盖层晕边带
     bool ovUsed = false;
-    cv::Mat ovA, ovB;
-    if (useOverlayMask) {
-        ovA = overlayMask(al.A);
-        ovB = overlayMask(al.B);
-        if (!ovA.empty()) {
-            valid.setTo(0, ovA);
-            ovUsed = true;
-        }
-        if (!ovB.empty()) {
-            valid.setTo(0, ovB);
-            ovUsed = true;
-        }
-    }
     cv::Mat ovUnion;
-    if (!ovA.empty() || !ovB.empty()) {
-        ovUnion = cv::Mat::zeros(al.A.size(), CV_8UC1);
-        if (!ovA.empty()) cv::bitwise_or(ovUnion, ovA, ovUnion);
-        if (!ovB.empty()) cv::bitwise_or(ovUnion, ovB, ovUnion);
+    if (useOverlayMask) {
+        for (int which = 0; which < 2; ++which) {
+            cv::Mat raw = overlayRaw(which == 0 ? al.A : al.B);
+            if (raw.empty()) continue;
+            cv::Mat mValid;
+            cv::dilate(raw, mValid, ellipseKernel(P::OVERLAY_VALID_DILATE));
+            valid.setTo(0, mValid);
+            cv::Mat halo = overlayHalo(raw);
+            validStat.setTo(0, halo);
+            if (ovUnion.empty()) ovUnion = halo.clone();
+            else cv::bitwise_or(ovUnion, halo, ovUnion);
+            ovUsed = true;
+        }
     }
 
     cv::Mat dE = computeDE(al.A, al.B, valid);
-    Thresholds th = adaptiveThresholds(dE, valid);
+    Thresholds th = adaptiveThresholds(dE, validStat);
     std::vector<Blob> blobs = detectCandidates(dE, valid, th.t_hi, th.t_lo);
 
     cv::Mat edgeMap = cv::Mat::zeros(al.A.size(), CV_8UC1);
@@ -1477,6 +1487,30 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
     }
 
     std::vector<Group> groups = mergeBlobs(blobs, edgeMap, dE, th.t_lo);
+    if (!ovUnion.empty()) {
+        // 圈边鬼影：强像素几乎全落在覆盖层晕边带内（如对齐差 1px 时圈描边抗锯齿边产生的细碎差），不是真实差异
+        std::vector<Group> kept;
+        kept.reserve(groups.size());
+        for (const auto& g : groups) {
+            int x0 = std::max(0, g.x0), y0 = std::max(0, g.y0);
+            int x1 = std::min(al.A.cols - 1, g.x1), y1 = std::min(al.A.rows - 1, g.y1);
+            int npx = 0, nh = 0;
+            for (int yy = y0; yy <= y1; ++yy) {
+                const float* drow = dE.ptr<float>(yy);
+                const uchar* vrow = valid.ptr<uchar>(yy);
+                const uchar* orow = ovUnion.ptr<uchar>(yy);
+                for (int xx = x0; xx <= x1; ++xx) {
+                    if (vrow[xx] != 0 && drow[xx] > th.t_hi) {
+                        ++npx;
+                        if (orow[xx] != 0) ++nh;
+                    }
+                }
+            }
+            if (npx > 0 && double(nh) >= P::GHOST_HALO_FRAC * double(npx)) continue;
+            kept.push_back(g);
+        }
+        groups.swap(kept);
+    }
     const int Ha = al.A.rows, Wa = al.A.cols;
     std::vector<Spot> spots;
     spots.reserve(groups.size());

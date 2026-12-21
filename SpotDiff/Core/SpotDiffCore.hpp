@@ -60,6 +60,8 @@ struct Params {
     static constexpr int    OVERLAY_G         = 210;
     static constexpr int    OVERLAY_MIN_PX    = 1500;
     static constexpr int    OVERLAY_DILATE    = 17;
+    static constexpr int    OVERLAY_VALID_DILATE = 5;
+    static constexpr double GHOST_HALO_FRAC   = 0.85;
 };
 
 struct Spot {

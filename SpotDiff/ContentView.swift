@@ -36,13 +36,6 @@ struct ContentView: View {
             }
             .navigationTitle("找茬标注")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Text(appVersion)
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 bottomPanel
             }
