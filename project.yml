@@ -44,3 +44,22 @@ targets:
           - "$(SRCROOT)/SpotDiff/Core"
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: ""
+  EngineDiag:
+    type: tool
+    platform: macOS
+    deploymentTarget: "12.0"
+    sources:
+      - path: SpotDiff/Core/SpotDiffCore.cpp
+      - path: SpotDiff/Core/SpotDiffCore.hpp
+      - path: tools/diag_main.cpp
+    dependencies:
+      - package: OpenCV
+        product: OpenCV-NoDNN
+    settings:
+      base:
+        PRODUCT_NAME: engine-diag
+        CLANG_CXX_LANGUAGE_STANDARD: c++17
+        CLANG_CXX_LIBRARY: libc++
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/SpotDiff/Core"
+        CODE_SIGNING_ALLOWED: NO

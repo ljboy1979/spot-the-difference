@@ -1,0 +1,21 @@
+name: Diag v10 macOS
+on:
+  push:
+    branches: [ diag-v10 ]
+  workflow_dispatch:
+jobs:
+  diag:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: xcodegen generate
+      - name: Build EngineDiag
+        run: |
+          set -o pipefail
+          xcodebuild -project SpotDiff.xcodeproj -scheme EngineDiag -configuration Release -destination 'platform=macOS' -derivedDataPath "$RUNNER_TEMP/dd" build
+      - name: Run diag
+        run: |
+          BIN="$RUNNER_TEMP/dd/Build/Products/Release/engine-diag"
+          "$BIN" tools/diag_door698.jpg tools/diag_q90.jpg
