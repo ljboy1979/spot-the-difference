@@ -1,0 +1,37 @@
+name: Diag macOS Slots
+
+on:
+  push:
+    branches: [ diag-slots ]
+  workflow_dispatch:
+
+jobs:
+  diag:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build EngineDiag
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project SpotDiff.xcodeproj \
+            -scheme EngineDiag \
+            -configuration Release \
+            -destination 'platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/dd" \
+            build
+
+      - name: Run diag
+        run: |
+          BIN="$RUNNER_TEMP/dd/Build/Products/Release/engine-diag"
+          ls -l "$BIN"
+          "$BIN" tools/diag_newcliff.jpg
