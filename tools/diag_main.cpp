@@ -135,6 +135,45 @@ int main(int argc, char** argv) {
            r.panelA.x0, r.panelA.y0, r.panelA.x1, r.panelA.y1, r.posAx, r.posAy);
     printf("engine slots: valid=%d total=%d check=%d question=%d\n",
            (int)r.slots.valid, r.slots.total, r.slots.check, r.slots.question);
+
+    // Test the exact path used by the app: annotateBuffer(bytes, true, false, false)
+    {
+        FILE* f = fopen(argv[1], "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long sz = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            std::vector<unsigned char> bytes(sz);
+            if (fread(bytes.data(), 1, sz, f) == (size_t)sz) {
+                AnnotateOutput out = annotateBuffer(bytes, true, false, false);
+                printf("annotateBuffer: err='%s' jpeg=%zu spots=%zu slots valid=%d total=%d check=%d question=%d\n",
+                       out.error.c_str(), out.jpeg.size(), out.result.spots.size(),
+                       (int)out.result.slots.valid, out.result.slots.total,
+                       out.result.slots.check, out.result.slots.question);
+            }
+            fclose(f);
+        }
+    }
+
+    // Test resized / re-encoded variants through annotateBuffer
+    for (int w : {1080, 1179, 1206, 1284, 1290, 1320, 1440}) {
+        int h = (int)std::lround(img.rows * (double)w / img.cols);
+        cv::Mat rs;
+        cv::resize(img, rs, cv::Size(w, h), 0, 0, w < img.cols ? cv::INTER_AREA : cv::INTER_CUBIC);
+        std::vector<unsigned char> jb;
+        cv::imencode(".jpg", rs, jb, {cv::IMWRITE_JPEG_QUALITY, 85});
+        AnnotateOutput out = annotateBuffer(jb, true, false, false);
+        printf("variant %dx%d jpg85: spots=%zu slots valid=%d total=%d check=%d question=%d\n",
+               w, h, out.result.spots.size(), (int)out.result.slots.valid,
+               out.result.slots.total, out.result.slots.check, out.result.slots.question);
+        std::vector<unsigned char> pb;
+        cv::imencode(".png", rs, pb);
+        AnnotateOutput out2 = annotateBuffer(pb, true, false, false);
+        printf("variant %dx%d png: spots=%zu slots valid=%d total=%d check=%d question=%d\n",
+               w, h, out2.result.spots.size(), (int)out2.result.slots.valid,
+               out2.result.slots.total, out2.result.slots.check, out2.result.slots.question);
+    }
+
     for (int thr : {195, 180, 160, 140, 120}) {
         Slots s = diagSlots(img, r.panelA.y0, thr);
         printf("=> thr=%d valid=%d total=%d check=%d question=%d\n",
