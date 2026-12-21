@@ -173,7 +173,7 @@ struct ContentView: View {
                     .font(.caption)
                     .foregroundColor(mismatch ? .orange : .secondary)
             } else {
-                Text("顶部状态条：未识别到槽位")
+                Text("顶部状态条：未识别到槽位" + (r.slotInfo.isEmpty ? "" : "（\(r.slotInfo)）"))
                     .font(.caption)
                     .foregroundColor(.secondary)
             }

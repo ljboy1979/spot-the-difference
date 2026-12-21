@@ -1181,14 +1181,90 @@ static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
 
 static Slots readStatusSlots(const cv::Mat& img, int a0) {
     Slots res;
-    // 槽位尺寸阈值按画面宽度归一（基准 1279），避免高分辨率截图字形超出固定像素上限而整体漏识
-    const double sc = std::max(0.5, std::min(2.5, img.cols / 1279.0));
+    // 槽位尺寸阈值按画面宽度归一（基准 1279），避免高/低分辨率截图字形超出固定像素上下限而整体漏识
+    const double sc = std::max(0.35, std::min(8.0, img.cols / 1279.0));
     int y0 = std::max(0, a0 - int(220 * sc));
     int y1 = std::min(img.rows, a0 + int(110 * sc)); // 槽位行可能紧贴面板 A，甚至被算进画面上沿，上下留足余量
-    if (y1 <= y0) return res;
+    if (y1 <= y0) { res.info = "no-window"; return res; }
     cv::Mat reg = img(cv::Rect(0, y0, img.cols, y1 - y0));
     const int Hr = reg.rows, Wr = reg.cols;
-    if (Hr < 20 || Wr < 20) return res;
+    if (Hr < 20 || Wr < 20) { res.info = "small"; return res; }
+
+    // 1) 徽章识别：绿色圆徽章 = 已找到 ✓，同一行的灰色圆徽章 = 待找 ?。
+    //    直接按颜色/几何找徽章，不依赖白色字形亮度阈值，画面偏暗或色温偏差时仍稳定。
+    cv::Mat gm = cv::Mat::zeros(Hr, Wr, CV_8UC1);
+    cv::Mat grm = cv::Mat::zeros(Hr, Wr, CV_8UC1);
+    for (int y = 0; y < Hr; ++y) {
+        const cv::Vec3b* row = reg.ptr<cv::Vec3b>(y);
+        uchar* gp = gm.ptr<uchar>(y);
+        uchar* pp = grm.ptr<uchar>(y);
+        for (int x = 0; x < Wr; ++x) {
+            int b = row[x][0], g = row[x][1], r = row[x][2];
+            int mx = std::max({b, g, r}), mn = std::min({b, g, r});
+            if (g - std::max(r, b) > 30 && g > 80) gp[x] = 255;
+            if (mx < 235 && mx > 90 && (mx - mn) < 25) pp[x] = 255;
+        }
+    }
+    cv::Mat lab, stats, cents;
+    int n = cv::connectedComponentsWithStats(gm, lab, stats, cents, 8, CV_32S);
+    const double gdmin = 45 * sc, gdmax = 100 * sc;
+    const double gamin = 1200 * sc * sc, gamax = 6500 * sc * sc;
+    struct Badge { double cx, cy; };
+    std::vector<Badge> greens;
+    for (int i = 1; i < n; ++i) {
+        int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
+        int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+        int area = stats.at<int>(i, cv::CC_STAT_AREA);
+        if (!(bw >= gdmin && bw <= gdmax && bh >= gdmin && bh <= gdmax)) continue;
+        if (!(area >= gamin && area <= gamax)) continue;
+        double ratio = double(bw) / double(bh);
+        if (ratio < 0.75 || ratio > 1.33) continue;
+        greens.push_back({cents.at<double>(i, 0), cents.at<double>(i, 1)});
+    }
+    int ng = int(greens.size());
+    int gRow = 0;
+    if (ng >= 3) {
+        std::vector<int> bestBand;
+        for (int i = 0; i < ng; ++i) {
+            std::vector<int> band;
+            for (int j = 0; j < ng; ++j) {
+                if (std::abs(greens[j].cy - greens[i].cy) <= 25 * sc) band.push_back(j);
+            }
+            if (band.size() > bestBand.size()) bestBand = band;
+        }
+        gRow = int(bestBand.size());
+        if (bestBand.size() >= 3) {
+            double rowCy = 0.0;
+            for (int idx : bestBand) rowCy += greens[idx].cy;
+            rowCy /= double(bestBand.size());
+            cv::Mat glab, gstats, gcents;
+            int n2 = cv::connectedComponentsWithStats(grm, glab, gstats, gcents, 8, CV_32S);
+            bool hasQ = false;
+            for (int j = 1; j < n2; ++j) {
+                int bw = gstats.at<int>(j, cv::CC_STAT_WIDTH);
+                int bh = gstats.at<int>(j, cv::CC_STAT_HEIGHT);
+                int area = gstats.at<int>(j, cv::CC_STAT_AREA);
+                double ccy = gcents.at<double>(j, 1);
+                if (std::abs(ccy - rowCy) > 25 * sc) continue;
+                if (!(bw >= 50 * sc && bw <= 100 * sc && bh >= 50 * sc && bh <= 100 * sc)) continue;
+                if (!(area >= 1500 * sc * sc && area <= 6000 * sc * sc)) continue;
+                double ratio = double(bw) / double(bh);
+                if (ratio < 0.7 || ratio > 1.43) continue;
+                hasQ = true;
+                break;
+            }
+            int q = hasQ ? 1 : 0;
+            res.valid = true;
+            res.check = int(bestBand.size());
+            res.question = q;
+            res.total = res.check + q;
+            res.info = "badge g=" + std::to_string(res.check) + " q=" + std::to_string(q);
+            return res;
+        }
+    }
+
+    // 2) 回退：白色字形（旧版纯灰/白徽章 UI 没有绿色徽章）
+    std::string dbg = "badge ng=" + std::to_string(ng) + " row=" + std::to_string(gRow);
     const double amin = 55.0 * sc * sc, amax = 900.0 * sc * sc;
     const double dmin = 7.0 * sc, dmax = 60.0 * sc;
     const int pad = int(std::lround(9 * sc));
@@ -1204,19 +1280,19 @@ static Slots readStatusSlots(const cv::Mat& img, int a0) {
             if (mn > 195) wr[x] = 255;
         }
     }
-    cv::Mat lab, stats, cents;
-    int n = cv::connectedComponentsWithStats(wm, lab, stats, cents, 8, CV_32S);
+    cv::Mat lab2, stats2, cents2;
+    int n3 = cv::connectedComponentsWithStats(wm, lab2, stats2, cents2, 8, CV_32S);
     struct Comp {
         int x0, y0, x1, y1;
         double e;
     };
     std::vector<Comp> comps;
-    for (int i = 1; i < n; ++i) {
-        int bx = stats.at<int>(i, cv::CC_STAT_LEFT);
-        int by = stats.at<int>(i, cv::CC_STAT_TOP);
-        int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
-        int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
-        int area = stats.at<int>(i, cv::CC_STAT_AREA);
+    for (int i = 1; i < n3; ++i) {
+        int bx = stats2.at<int>(i, cv::CC_STAT_LEFT);
+        int by = stats2.at<int>(i, cv::CC_STAT_TOP);
+        int bw = stats2.at<int>(i, cv::CC_STAT_WIDTH);
+        int bh = stats2.at<int>(i, cv::CC_STAT_HEIGHT);
+        int area = stats2.at<int>(i, cv::CC_STAT_AREA);
         if (!(area >= amin && area <= amax && bw >= dmin && bw <= dmax && bh >= dmin && bh <= dmax)) continue;
         int x0e = std::max(0, bx - pad), x1e = std::min(Wr, bx + bw + pad);
         int y0e = std::max(0, by - pad), y1e = std::min(Hr, by + bh + pad);
@@ -1235,7 +1311,7 @@ static Slots readStatusSlots(const cv::Mat& img, int a0) {
         double e = meanG - std::max(meanB, meanR);
         comps.push_back({bx, by, bx + bw, by + bh, e});
     }
-    if (comps.empty()) return res;
+    if (comps.empty()) { res.info = dbg + " glyph=0"; return res; }
 
     std::stable_sort(comps.begin(), comps.end(), [](const Comp& a, const Comp& b) {
         return a.y0 < b.y0;
@@ -1271,7 +1347,11 @@ static Slots readStatusSlots(const cv::Mat& img, int a0) {
         }
         if (band.size() > best.size()) best = band;
     }
-    if (best.size() < 3) return res;
+    if (best.size() < 3) {
+        res.info = dbg + " glyph c=" + std::to_string(comps.size())
+                 + " s=" + std::to_string(slots.size()) + " row=" + std::to_string(best.size());
+        return res;
+    }
     int ck = 0;
     for (size_t idx : best) {
         if (slots[idx].e >= 20.0) ++ck;
@@ -1280,6 +1360,7 @@ static Slots readStatusSlots(const cv::Mat& img, int a0) {
     res.total = static_cast<int>(best.size());
     res.check = ck;
     res.question = res.total - ck;
+    res.info = dbg + " glyph row=" + std::to_string(best.size());
     return res;
 }
 

@@ -84,6 +84,7 @@ struct Slots {
     int total = 0;
     int check = 0;
     int question = 0;
+    std::string info;              // compact diagnostics shown when slot detection fails
 };
 
 struct PanelRect {
