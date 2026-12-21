@@ -140,7 +140,7 @@ struct ContentView: View {
             if let r = result {
                 summaryView(r)
             } else {
-                Text("新差异用白圈标出；已有绿圈的差异不再重复标记。\n版本 \(appVersion)")
+                Text("新差异用红圈标出；已有绿圈的差异不再重复标记。\n版本 \(appVersion)")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -157,7 +157,9 @@ struct ContentView: View {
     private func summaryView(_ r: SDResult) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline) {
-                Text("新检出 \(r.newCount) 处 / 共 \(r.totalCount) 处")
+                // 有槽位时总数 = 游戏已找到的槽位数 + 本次新检出的差异数；否则用检测到的总差异数
+                let totalShown = r.slotsValid ? (r.slotCheck + r.newCount) : r.totalCount
+                Text("新检出 \(r.newCount) 处 / 共 \(totalShown) 处")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
                 Text(String(format: "%.0f ms", r.elapsedMs))
@@ -236,7 +238,7 @@ struct ContentView: View {
         isWorking = true
 
         DispatchQueue.global(qos: .userInitiated).async {
-            // 固定默认行为：屏蔽原有绿圈 → 只把未圈出的新差异画成白圈
+            // 固定默认行为：屏蔽原有绿圈 → 只把未圈出的新差异画成红圈
             let out = SDSpotDiff.annotateData(data,
                                               useOverlay: true,
                                               drawAll: false,

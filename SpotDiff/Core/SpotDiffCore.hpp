@@ -118,7 +118,7 @@ struct AnnotateOutput {
 DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask = true);
 
 // Draw rings (default) or rectangle boxes around spots.
-// drawAll=false -> only spots not already circled on the original screenshot (white).
+// drawAll=false -> only spots not already circled on the original screenshot (red).
 // drawAll=true  -> all spots in green (legacy --all behaviour).
 cv::Mat draw(cv::Mat img, const DetectionResult& result, bool drawAll, bool rectMode);
 

@@ -1095,6 +1095,29 @@ static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
         return frac >= P::OVERLAY_BARRIER_FRAC;
     };
 
+    auto barrierPxInGap = [&](int ai, int bi) -> int {
+        if (barrier.empty() || barrier.rows != dE.rows || barrier.cols != dE.cols) return 0;
+        const Blob& a = blobs[ai];
+        const Blob& b = blobs[bi];
+        int gap_y = std::max(a.y0, b.y0) - std::min(a.y1, b.y1);
+        int gap_x = std::max(a.x0, b.x0) - std::min(a.x1, b.x1);
+        int x0 = 0, x1 = -1, y0 = 0, y1 = -1;
+        if (gap_y > 0) {
+            x0 = std::max(a.x0, b.x0); x1 = std::min(a.x1, b.x1);
+            y0 = std::min(a.y1, b.y1) + 1; y1 = std::max(a.y0, b.y0) - 1;
+        } else if (gap_x > 0) {
+            x0 = std::min(a.x1, b.x1) + 1; x1 = std::max(a.x0, b.x0) - 1;
+            y0 = std::max(a.y0, b.y0); y1 = std::min(a.y1, b.y1);
+        } else {
+            return 0;
+        }
+        if (x1 < x0 || y1 < y0) return 0;
+        x0 = std::max(0, x0); x1 = std::min(barrier.cols - 1, x1);
+        y0 = std::max(0, y0); y1 = std::min(barrier.rows - 1, y1);
+        if (x1 < x0 || y1 < y0) return 0;
+        return cv::countNonZero(barrier(cv::Rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1)));
+    };
+
     auto nearPair = [&](int ai, int bi) -> bool {
         if (crossesBarrier(ai, bi)) return false;
         const Blob& a = blobs[ai];
@@ -1123,6 +1146,12 @@ static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
 
         double dist = std::sqrt(double(std::pow(std::max(gap_x, 0), 2)) +
                                 double(std::pow(std::max(gap_y, 0), 2)));
+        // 小碎片与大差异块、间距超过直接合并半径、且间隙带里穿过原画绿圈线：只有弱阈值下仍连通才合并，
+        // 避免旁边绿圈里的旧差异把附近新出现的小差异（如瓶盖）吞进旧圈判成已圈出。
+        if (tiny(ai) != tiny(bi) && dist > gapDirect && barrierPxInGap(ai, bi) > 0 &&
+            !weakConnected(ai, bi)) {
+            return false;
+        }
         if (dist <= gapDirect && weakConnected(ai, bi)) return true;
 
         if (0 <= gap_y && gap_y <= mergeGap && ox >= P::MERGE_XOVR * std::min(aw, bw)) {
