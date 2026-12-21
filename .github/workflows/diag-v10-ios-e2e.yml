@@ -1,0 +1,30 @@
+name: E2E iOS Simulator Annotate
+on:
+  push:
+    branches: [ diag-v10 ]
+  workflow_dispatch:
+jobs:
+  e2e:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: xcodegen generate
+      - name: Boot simulator
+        id: sim
+        run: |
+          DEV=$(xcrun simctl list devices available | grep -m1 -E "iPhone" | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
+          echo "device=$DEV"
+          xcrun simctl boot "$DEV" || true
+          xcrun simctl bootstatus "$DEV" -b
+          echo "udid=$DEV" >> "$GITHUB_OUTPUT"
+      - name: Build for simulator
+        run: |
+          set -o pipefail
+          xcodebuild -project SpotDiff.xcodeproj -scheme SpotDiff -configuration Debug -destination "id=${{ steps.sim.outputs.udid }}" -derivedDataPath "$RUNNER_TEMP/ddios" CODE_SIGNING_ALLOWED=NO build
+      - name: Run in-app E2E
+        run: |
+          APP=$(find "$RUNNER_TEMP/ddios/Build/Products" -maxdepth 2 -name "SpotDiff.app" | head -1)
+          xcrun simctl install "${{ steps.sim.outputs.udid }}" "$APP"
+          xcrun simctl launch --console-pty "${{ steps.sim.outputs.udid }}" com.joe.spotdiff --e2e-annotate
