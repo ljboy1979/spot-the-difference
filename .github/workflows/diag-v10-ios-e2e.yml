@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
 jobs:
   e2e:
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -28,3 +28,4 @@ jobs:
           APP=$(find "$RUNNER_TEMP/ddios/Build/Products" -maxdepth 2 -name "SpotDiff.app" | head -1)
           xcrun simctl install "${{ steps.sim.outputs.udid }}" "$APP"
           xcrun simctl launch --console-pty "${{ steps.sim.outputs.udid }}" com.joe.spotdiff --e2e-annotate
+

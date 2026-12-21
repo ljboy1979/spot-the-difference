@@ -1,7 +1,5 @@
 name: Diag v10 macOS
 on:
-  push:
-    branches: [ diag-v10 ]
   workflow_dispatch:
 jobs:
   diag:
@@ -19,3 +17,4 @@ jobs:
         run: |
           BIN="$RUNNER_TEMP/dd/Build/Products/Release/engine-diag"
           "$BIN" tools/diag_door698.jpg tools/diag_q90.jpg
+
