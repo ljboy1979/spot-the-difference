@@ -20,6 +20,12 @@ struct ContentView: View {
     @State private var photoItem: PhotosPickerItem?
     @State private var showFileImporter = false
 
+    private var appVersion: String {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        return "v\(version) (\(build))"
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -30,6 +36,13 @@ struct ContentView: View {
             }
             .navigationTitle("找茬标注")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Text(appVersion)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 bottomPanel
             }
@@ -147,7 +160,7 @@ struct ContentView: View {
             if let r = result {
                 summaryView(r)
             } else {
-                Text("默认只给未圈出的新差异画白圈；开启「全部绿圈」则全部画绿圈。")
+                Text("默认只给未圈出的新差异画白圈；开启「全部绿圈」则全部画绿圈。\n版本 \(appVersion)")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -216,6 +229,10 @@ struct ContentView: View {
                 .foregroundColor(.secondary)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
+
+            Text("版本 \(appVersion)")
+                .font(.caption2)
+                .foregroundColor(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
