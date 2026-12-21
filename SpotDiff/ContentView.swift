@@ -13,10 +13,6 @@ struct ContentView: View {
     @State private var noticeText: String?
     @State private var isWorking = false
 
-    @State private var useOverlay = true
-    @State private var drawAll = false
-    @State private var rectMode = false
-
     @State private var photoItem: PhotosPickerItem?
     @State private var showFileImporter = false
 
@@ -49,9 +45,6 @@ struct ContentView: View {
             .onChange(of: photoItem) { item in
                 loadPhotoItem(item)
             }
-            .onChange(of: useOverlay) { _ in rerunIfPossible() }
-            .onChange(of: drawAll) { _ in rerunIfPossible() }
-            .onChange(of: rectMode) { _ in rerunIfPossible() }
         }
     }
 
@@ -132,12 +125,6 @@ struct ContentView: View {
                 .disabled(annotatedData == nil || isWorking)
             }
 
-            HStack(spacing: 8) {
-                chip("屏蔽绿圈", isOn: $useOverlay)
-                chip("矩形框", isOn: $rectMode)
-                chip("全部绿圈", isOn: $drawAll)
-            }
-
             if let errorText = errorText {
                 Text(errorText)
                     .font(.footnote)
@@ -153,7 +140,7 @@ struct ContentView: View {
             if let r = result {
                 summaryView(r)
             } else {
-                Text("默认只给未圈出的新差异画白圈；开启「全部绿圈」则全部画绿圈。\n版本 \(appVersion)")
+                Text("新差异用白圈标出；已有绿圈的差异不再重复标记。\n版本 \(appVersion)")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -165,31 +152,6 @@ struct ContentView: View {
         .overlay(alignment: .top) {
             Divider().opacity(0.5)
         }
-    }
-
-    private func chip(_ title: String, isOn: Binding<Bool>) -> some View {
-        Button {
-            isOn.wrappedValue.toggle()
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: isOn.wrappedValue ? "checkmark.circle.fill" : "circle")
-                    .font(.caption)
-                Text(title)
-                    .font(.footnote.weight(.medium))
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity)
-            .foregroundColor(isOn.wrappedValue ? Color.white : Color.primary)
-            .background(
-                isOn.wrappedValue
-                    ? Color.accentColor
-                    : Color(uiColor: .tertiarySystemFill)
-            )
-            .clipShape(Capsule())
-        }
-        .buttonStyle(.plain)
     }
 
     private func summaryView(_ r: SDResult) -> some View {
@@ -215,13 +177,6 @@ struct ContentView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
-
-            Text("对齐 \(r.method) · T_hi \(String(format: "%.1f", r.tHi)) · T_lo \(String(format: "%.1f", r.tLo))"
-                 + (r.overlayMasked ? " · 已屏蔽绿圈" : ""))
-                .font(.caption2)
-                .foregroundColor(.secondary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
 
             Text("版本 \(appVersion)")
                 .font(.caption2)
@@ -274,26 +229,18 @@ struct ContentView: View {
         }
     }
 
-    private func rerunIfPossible() {
-        guard let data = sourceData, !isWorking else { return }
-        runDetection(data)
-    }
-
     private func runDetection(_ data: Data) {
         sourceData = data
         errorText = nil
         noticeText = nil
         isWorking = true
 
-        let overlay = useOverlay
-        let all = drawAll
-        let rect = rectMode
-
         DispatchQueue.global(qos: .userInitiated).async {
+            // 固定默认行为：屏蔽原有绿圈 → 只把未圈出的新差异画成白圈
             let out = SDSpotDiff.annotateData(data,
-                                              useOverlay: overlay,
-                                              drawAll: all,
-                                              rectMode: rect)
+                                              useOverlay: true,
+                                              drawAll: false,
+                                              rectMode: false)
             DispatchQueue.main.async {
                 self.isWorking = false
                 if let message = out.errorMessage {
