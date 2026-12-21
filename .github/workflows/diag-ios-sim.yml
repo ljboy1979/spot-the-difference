@@ -1,0 +1,49 @@
+name: Diag iOS Simulator Slots
+
+on:
+  push:
+    branches: [ diag-slots ]
+  workflow_dispatch:
+
+jobs:
+  simdiag:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Boot iPhone simulator
+        id: sim
+        run: |
+          DEV=$(xcrun simctl list devices available | grep -m1 -E "iPhone" | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
+          echo "device=$DEV"
+          xcrun simctl boot "$DEV" || true
+          xcrun simctl bootstatus "$DEV" -b
+          echo "udid=$DEV" >> "$GITHUB_OUTPUT"
+
+      - name: Build for simulator
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project SpotDiff.xcodeproj \
+            -scheme SpotDiff \
+            -configuration Debug \
+            -destination "id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath "$RUNNER_TEMP/ddios" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Run in-app diagnostic on simulator
+        run: |
+          APP=$(find "$RUNNER_TEMP/ddios/Build/Products" -maxdepth 2 -name "SpotDiff.app" | head -1)
+          echo "APP=$APP"
+          ls -la "$APP" | head -20
+          xcrun simctl install "${{ steps.sim.outputs.udid }}" "$APP"
+          xcrun simctl launch --console-pty "${{ steps.sim.outputs.udid }}" com.joe.spotdiff --diag-slots
