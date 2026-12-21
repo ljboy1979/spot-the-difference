@@ -25,7 +25,9 @@ using P = Params;
 
 const cv::Scalar kRingColor(105, 228, 160);    // BGR light green
 const cv::Scalar kRingInner(200, 246, 215);
-const cv::Scalar kWhiteRing(246, 246, 246);
+const cv::Scalar kRedRing(45, 45, 235);        // BGR red: 新找出（未圈出）的差异
+const cv::Scalar kRedGlow(30, 30, 120);
+const cv::Scalar kRedInner(205, 205, 255);
 
 struct Blob {
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
@@ -891,7 +893,8 @@ static std::vector<Blob> detectCandidates(const cv::Mat& dE, const cv::Mat& usab
 static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
                                      const cv::Mat& edgeMask,
                                      const cv::Mat& dE,
-                                     double t_lo) {
+                                     double t_lo,
+                                     const cv::Mat& barrier) {
     const int n = static_cast<int>(blobs.size());
     if (n == 0) return {};
 
@@ -1064,7 +1067,36 @@ static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
                std::abs(ib.ax * vx + ib.ay * vy) >= cmin;
     };
 
+    // 两块之间的间隙带内若大量覆盖层（原画绿圈）像素，说明它们被绿圈隔开，是不同目标，不能合并
+    auto crossesBarrier = [&](int ai, int bi) -> bool {
+        if (barrier.empty() || barrier.rows != dE.rows || barrier.cols != dE.cols) return false;
+        const Blob& a = blobs[ai];
+        const Blob& b = blobs[bi];
+        int gap_y = std::max(a.y0, b.y0) - std::min(a.y1, b.y1);
+        int gap_x = std::max(a.x0, b.x0) - std::min(a.x1, b.x1);
+        int x0 = 0, x1 = -1, y0 = 0, y1 = -1;
+        if (gap_y > 0) {
+            x0 = std::max(a.x0, b.x0); x1 = std::min(a.x1, b.x1);
+            y0 = std::min(a.y1, b.y1) + 1; y1 = std::max(a.y0, b.y0) - 1;
+        } else if (gap_x > 0) {
+            x0 = std::min(a.x1, b.x1) + 1; x1 = std::max(a.x0, b.x0) - 1;
+            y0 = std::max(a.y0, b.y0); y1 = std::min(a.y1, b.y1);
+        } else {
+            return false;
+        }
+        if (x1 < x0 || y1 < y0) return false;
+        x0 = std::max(0, x0); x1 = std::min(barrier.cols - 1, x1);
+        y0 = std::max(0, y0); y1 = std::min(barrier.rows - 1, y1);
+        if (x1 < x0 || y1 < y0) return false;
+        cv::Rect r(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+        cv::Mat sub = barrier(r);
+        if (sub.total() <= 0) return false;
+        double frac = double(cv::countNonZero(sub)) / double(sub.total());
+        return frac >= P::OVERLAY_BARRIER_FRAC;
+    };
+
     auto nearPair = [&](int ai, int bi) -> bool {
+        if (crossesBarrier(ai, bi)) return false;
         const Blob& a = blobs[ai];
         const Blob& b = blobs[bi];
         int aw = a.x1 - a.x0 + 1, ah = a.y1 - a.y0 + 1;
@@ -1239,7 +1271,7 @@ static Slots readStatusSlots(const cv::Mat& img, int a0) {
             rowCy /= double(bestBand.size());
             cv::Mat glab, gstats, gcents;
             int n2 = cv::connectedComponentsWithStats(grm, glab, gstats, gcents, 8, CV_32S);
-            bool hasQ = false;
+            int q = 0;
             for (int j = 1; j < n2; ++j) {
                 int bw = gstats.at<int>(j, cv::CC_STAT_WIDTH);
                 int bh = gstats.at<int>(j, cv::CC_STAT_HEIGHT);
@@ -1250,10 +1282,8 @@ static Slots readStatusSlots(const cv::Mat& img, int a0) {
                 if (!(area >= 1500 * sc * sc && area <= 6000 * sc * sc)) continue;
                 double ratio = double(bw) / double(bh);
                 if (ratio < 0.7 || ratio > 1.43) continue;
-                hasQ = true;
-                break;
+                ++q;
             }
-            int q = hasQ ? 1 : 0;
             res.valid = true;
             res.check = int(bestBand.size());
             res.question = q;
@@ -1421,10 +1451,10 @@ static void drawNumber(cv::Mat& vis, int x, int y, int r, int n) {
 }
 
 static cv::Mat drawRings(cv::Mat img, const DetectionResult& result,
-                         const std::vector<Spot>& drawList, bool white) {
-    const cv::Scalar color = white ? kWhiteRing : kRingColor;
-    const cv::Scalar glow = white ? cv::Scalar(25, 25, 25) : kRingColor;
-    const cv::Scalar inner = white ? cv::Scalar(255, 255, 255) : kRingInner;
+                         const std::vector<Spot>& drawList, bool isNew) {
+    const cv::Scalar color = isNew ? kRedRing : kRingColor;
+    const cv::Scalar glow = isNew ? kRedGlow : kRingColor;
+    const cv::Scalar inner = isNew ? kRedInner : kRingInner;
 
     cv::Mat vis = img.clone();
     cv::Mat overlay = vis.clone();
@@ -1459,10 +1489,10 @@ static cv::Mat drawRings(cv::Mat img, const DetectionResult& result,
 }
 
 static cv::Mat drawBoxes(cv::Mat img, const DetectionResult& result,
-                         const std::vector<Spot>& drawList, bool white) {
-    const cv::Scalar color = white ? kWhiteRing : kRingColor;
-    const cv::Scalar glow = white ? cv::Scalar(25, 25, 25) : kRingColor;
-    const cv::Scalar inner = white ? cv::Scalar(255, 255, 255) : kRingInner;
+                         const std::vector<Spot>& drawList, bool isNew) {
+    const cv::Scalar color = isNew ? kRedRing : kRingColor;
+    const cv::Scalar glow = isNew ? kRedGlow : kRingColor;
+    const cv::Scalar inner = isNew ? kRedInner : kRingInner;
 
     cv::Mat vis = img.clone();
     cv::Mat overlay = vis.clone();
@@ -1557,10 +1587,13 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
     bool ovUsed = false;
     cv::Mat ovUnion;
     cv::Mat ovFillUnion;
+    cv::Mat ovRawUnion;
     if (useOverlayMask) {
         for (int which = 0; which < 2; ++which) {
             cv::Mat raw = overlayRaw(which == 0 ? al.A : al.B);
             if (raw.empty()) continue;
+            if (ovRawUnion.empty()) ovRawUnion = raw.clone();
+            else cv::bitwise_or(ovRawUnion, raw, ovRawUnion);
             cv::Mat mValid;
             cv::dilate(raw, mValid, ellipseKernel(P::OVERLAY_VALID_DILATE));
             valid.setTo(0, mValid);
@@ -1589,7 +1622,7 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
         cv::bitwise_or(edgeMap, edges, edgeMap);
     }
 
-    std::vector<Group> groups = mergeBlobs(blobs, edgeMap, dE, th.t_lo);
+    std::vector<Group> groups = mergeBlobs(blobs, edgeMap, dE, th.t_lo, ovRawUnion);
     if (!ovUnion.empty()) {
         // 圈边鬼影：强像素几乎全落在覆盖层晕边带内（如对齐差 1px 时圈描边抗锯齿边产生的细碎差），不是真实差异
         std::vector<Group> kept;
@@ -1684,9 +1717,9 @@ cv::Mat draw(cv::Mat img, const DetectionResult& result, bool drawAll, bool rect
     for (const auto& s : result.spots) {
         if (drawAll || !s.existing) drawList.push_back(s);
     }
-    bool white = !drawAll; // default = new spots -> white rings
-    if (rectMode) return drawBoxes(std::move(img), result, drawList, white);
-    return drawRings(std::move(img), result, drawList, white);
+    bool isNew = !drawAll; // default = new spots -> red rings
+    if (rectMode) return drawBoxes(std::move(img), result, drawList, isNew);
+    return drawRings(std::move(img), result, drawList, isNew);
 }
 
 bool encodeJpeg(const cv::Mat& bgr, std::vector<unsigned char>& out, int quality) {
