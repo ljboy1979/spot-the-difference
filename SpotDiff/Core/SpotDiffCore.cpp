@@ -78,6 +78,51 @@ static int roundInt(double v) {
     return static_cast<int>(std::llround(v));
 }
 
+static double geomOf(int width) {
+    return std::max(P::GEOM_MIN, std::min(P::GEOM_MAX, double(width) / P::GEOM_REF_W));
+}
+
+static int gk(int k, double g) {
+    int v = std::max(3, roundInt(double(k) * g));
+    if (v % 2 == 0) ++v;
+    return v;
+}
+
+static int ga(int n, double g) {
+    return std::max(4, roundInt(double(n) * g * g));
+}
+
+// 最小二乘拟合圆：x²+y² = 2·cx·x + 2·cy·y + c → (cx, cy, r)
+static bool fitCircleLS(const std::vector<cv::Point>& pts, double& cx, double& cy, double& rad) {
+    if (pts.size() < 6) return false;
+    cv::Mat A(static_cast<int>(pts.size()), 3, CV_64F);
+    cv::Mat b(static_cast<int>(pts.size()), 1, CV_64F);
+    for (size_t i = 0; i < pts.size(); ++i) {
+        double x = pts[i].x, y = pts[i].y;
+        A.at<double>(static_cast<int>(i), 0) = 2.0 * x;
+        A.at<double>(static_cast<int>(i), 1) = 2.0 * y;
+        A.at<double>(static_cast<int>(i), 2) = 1.0;
+        b.at<double>(static_cast<int>(i), 0) = x * x + y * y;
+    }
+    cv::Mat sol;
+    if (!cv::solve(A, b, sol, cv::DECOMP_SVD)) return false;
+    cx = sol.at<double>(0, 0);
+    cy = sol.at<double>(1, 0);
+    const double c = sol.at<double>(2, 0);
+    const double r2 = c + cx * cx + cy * cy;
+    if (r2 <= 0.0) return false;
+    rad = std::sqrt(r2);
+    return true;
+}
+
+static double qualityScoreB(int rawpx, double peak, double coh, double aspect,
+                            double meanVal, double tHi) {
+    return std::log1p(std::max(0, rawpx)) * 1.5 + 2.0 * coh +
+           std::log(std::max(0.01, peak / std::max(1e-6, tHi))) * 1.5 -
+           0.25 * std::max(0.0, aspect - 2.0) +
+           0.5 * std::min(1.0, meanVal / std::max(1e-6, tHi));
+}
+
 // ---------------- 1. panel split ----------------
 
 struct PanelSplit {
@@ -583,19 +628,16 @@ static void ringMasks(const cv::Mat& panel, cv::Mat& core, cv::Mat& glow) {
     }
 }
 
-static const std::vector<cv::Mat>& ringTemplates() {
-    static const std::vector<cv::Mat> tpls = []() {
-        std::vector<cv::Mat> v(P::RING_R_MAX - P::RING_R_MIN + 1);
-        for (int r = P::RING_R_MIN; r <= P::RING_R_MAX; ++r) {
-            const int R = 2 * r + 11;
-            cv::Mat tpl = cv::Mat::zeros(R, R, CV_32F);
-            cv::circle(tpl, cv::Point(R / 2, R / 2), r, cv::Scalar(1.0), 2);
-            cv::GaussianBlur(tpl, tpl, cv::Size(3, 3), 0.8);
-            v[r - P::RING_R_MIN] = tpl;
-        }
-        return v;
-    }();
-    return tpls;
+static const cv::Mat& ringTemplate(int r) {
+    static std::map<int, cv::Mat> tpls;
+    auto it = tpls.find(r);
+    if (it != tpls.end()) return it->second;
+    const int R = 2 * r + 11;
+    cv::Mat tpl = cv::Mat::zeros(R, R, CV_32F);
+    cv::circle(tpl, cv::Point(R / 2, R / 2), r, cv::Scalar(1.0), 2);
+    cv::GaussianBlur(tpl, tpl, cv::Size(3, 3), 0.8);
+    auto res = tpls.emplace(r, std::move(tpl));
+    return res.first->second;
 }
 
 static RingCover ringCover(const cv::Mat& core, const cv::Mat& glow,
@@ -632,26 +674,28 @@ static RingCover ringCover(const cv::Mat& core, const cv::Mat& glow,
 
 // 几何识别原画绿色描边圈：白芯圆环模板匹配 + 圆周白芯/绿晕覆盖率验证，
 // 与自然同色背景（亮绿天空/草叶/衣服）及纯白 App 标注圈区分。
-static std::vector<Ring> overlayRings(const cv::Mat& panel) {
+static std::vector<Ring> overlayRings(const cv::Mat& panel, double sc = P::RING_SCALE) {
     std::vector<Ring> out;
     const int h = panel.rows, w = panel.cols;
     if (w < 16 || h < 16) return out;
     cv::Mat core, glow;
     ringMasks(panel, core, glow);
-    const double sc = P::RING_SCALE;
-    const int pad = P::RING_PAD;
+    const double g = geomOf(w);
+    int rLo = std::max(8, roundInt(32.0 * g * sc));
+    int rHi = std::max(rLo + 1, roundInt(112.0 * g * sc));
+    const int pad = roundInt(128.0 * g * sc);
     cv::Mat coreF;
     core.convertTo(coreF, CV_32F);
     cv::Mat cs;
     cv::resize(coreF, cs, cv::Size(), sc, sc, cv::INTER_AREA);
     cv::Mat csp;
     cv::copyMakeBorder(cs, csp, pad, pad, pad, pad, cv::BORDER_CONSTANT, cv::Scalar(0));
-    const auto& tpls = ringTemplates();
 
     std::vector<RingCand> cands;
     const cv::Mat ones5 = cv::Mat::ones(5, 5, CV_8UC1);
-    for (int r = P::RING_R_MIN; r <= P::RING_R_MAX; ++r) {
-        const cv::Mat& tpl = tpls[r - P::RING_R_MIN];
+    for (int r = rLo; r <= rHi; ++r) {
+        const cv::Mat& tpl = ringTemplate(r);
+        if (tpl.rows > csp.rows || tpl.cols > csp.cols) continue;
         cv::Mat res;
         cv::matchTemplate(csp, tpl, res, cv::TM_CCORR_NORMED);
         // 只取局部峰值，避免阈值上方整片平台/光晕像素都进候选
@@ -676,14 +720,14 @@ static std::vector<Ring> overlayRings(const cv::Mat& panel) {
     }
     std::stable_sort(cands.begin(), cands.end(),
                      [](const RingCand& a, const RingCand& b) { return a.s > b.s; });
+    const double nms = P::RING_NMS_DIST * g;
     std::vector<RingCand> picked;
     for (const auto& c : cands) {
-        if (c.rad < 32.0 || c.rad > 112.0) continue;
+        if (c.rad < 32.0 * g || c.rad > 112.0 * g) continue;
         bool suppressed = false;
         for (const auto& p : picked) {
             const double dx = c.cx - p.cx, dy = c.cy - p.cy;
-            if (dx * dx + dy * dy < P::RING_NMS_DIST * P::RING_NMS_DIST &&
-                std::fabs(c.rad - p.rad) < 8.0) {
+            if (dx * dx + dy * dy < nms * nms && std::fabs(c.rad - p.rad) < 8.0 * g) {
                 suppressed = true;
                 break;
             }
@@ -727,12 +771,13 @@ static std::vector<Ring> overlayRings(const cv::Mat& panel) {
     std::stable_sort(rings.begin(), rings.end(), [](const RingScored& a, const RingScored& b) {
         return (a.cf + 0.5 * a.gf) > (b.cf + 0.5 * b.gf);
     });
+    const double mdist = P::RING_MERGE_DIST * g;
     std::vector<Ring> finalRings;
     for (const auto& t : rings) {
         bool merged = false;
         for (const auto& f : finalRings) {
             const double dx = t.cx - f.cx, dy = t.cy - f.cy;
-            if (dx * dx + dy * dy < P::RING_MERGE_DIST * P::RING_MERGE_DIST) {
+            if (dx * dx + dy * dy < mdist * mdist) {
                 merged = true;
                 break;
             }
@@ -743,11 +788,121 @@ static std::vector<Ring> overlayRings(const cv::Mat& panel) {
     return out;
 }
 
-static cv::Mat ringsToRaw(cv::Size size, const std::vector<Ring>& rings) {
+static std::vector<Ring> mergeRingLists(const std::vector<Ring>& base,
+                                        const std::vector<Ring>& extra, double g) {
+    std::vector<Ring> out = base;
+    const double md = P::RING_MERGE_DIST * g;
+    for (const auto& r : extra) {
+        bool dup = false;
+        for (const auto& f : out) {
+            const double dx = r.cx - f.cx, dy = r.cy - f.cy;
+            if (dx * dx + dy * dy < md * md && std::fabs(r.r - f.r) < 14.0 * g) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) out.push_back(r);
+    }
+    return out;
+}
+
+// 边界残缺环恢复：被面板边界裁切的绿圈模板匹配不完整，从剩余白芯/绿晕弧做连通域 + 最小二乘圆拟合 + 覆盖率验证。
+static std::vector<Ring> recoverBorderRings(const cv::Mat& panel, std::vector<Ring> rings,
+                                            int target, double g, bool onlyBorder = true) {
+    const int H = panel.rows, W = panel.cols;
+    if (H < 8 || W < 8 || int(rings.size()) >= target) return rings;
+    cv::Mat core, glow;
+    ringMasks(panel, core, glow);
+    const int edgeTol = roundInt(P::BORDER_FIT_TOL * g);
+    const int band = roundInt(P::BORDER_BAND * g);
+    const int minPx = std::max(8, roundInt(double(P::BORDER_MIN_PX) * g * g));
+    const int thick = std::max(3, roundInt(P::RING_STROKE * g) + 8);
+    const double mdist = P::RING_MERGE_DIST * g;
+    for (int iter = 0; iter < std::max(0, target - int(rings.size())); ++iter) {
+        cv::Mat dm = cv::Mat::zeros(H, W, CV_8UC1);
+        for (const auto& r : rings) {
+            cv::circle(dm, cv::Point(roundInt(r.cx), roundInt(r.cy)), roundInt(r.r),
+                       cv::Scalar(255), thick);
+        }
+        cv::Mat resid = cv::Mat::zeros(H, W, CV_8UC1);
+        for (int y = 0; y < H; ++y) {
+            const uchar* cr = core.ptr<uchar>(y);
+            const uchar* gr = glow.ptr<uchar>(y);
+            const uchar* dr = dm.ptr<uchar>(y);
+            uchar* rr = resid.ptr<uchar>(y);
+            const bool edgeRow = (y < band || y >= H - band);
+            for (int x = 0; x < W; ++x) {
+                if (!onlyBorder || edgeRow || x < band || x >= W - band) {
+                    if ((cr[x] || gr[x]) && !dr[x]) rr[x] = 1;
+                }
+            }
+        }
+        cv::Mat lab, stats, cents;
+        int n = cv::connectedComponentsWithStats(resid, lab, stats, cents, 8, CV_32S);
+        bool hasBest = false;
+        double bestScore = 0.0, bestCx = 0.0, bestCy = 0.0, bestRad = 0.0;
+        for (int i = 1; i < n; ++i) {
+            int x = stats.at<int>(i, cv::CC_STAT_LEFT);
+            int y = stats.at<int>(i, cv::CC_STAT_TOP);
+            int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
+            int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+            int area = stats.at<int>(i, cv::CC_STAT_AREA);
+            if (area < minPx) continue;
+            cv::Rect rect(x, y, bw, bh);
+            cv::Mat lsl = lab(rect), csl = core(rect);
+            std::vector<cv::Point> allPts, corePts;
+            allPts.reserve(area);
+            for (int yy = 0; yy < bh; ++yy) {
+                const int* lr = lsl.ptr<int>(yy);
+                const uchar* cr = csl.ptr<uchar>(yy);
+                for (int xx = 0; xx < bw; ++xx) {
+                    if (lr[xx] == i) {
+                        allPts.emplace_back(x + xx, y + yy);
+                        if (cr[xx]) corePts.emplace_back(x + xx, y + yy);
+                    }
+                }
+            }
+            const std::vector<cv::Point>& fitPts = corePts.size() >= 8 ? corePts : allPts;
+            double cx = 0.0, cy = 0.0, rad = 0.0;
+            if (!fitCircleLS(fitPts, cx, cy, rad)) continue;
+            if (rad < 28.0 * g || rad > 120.0 * g) continue;
+            if (!(cx >= -rad * 1.2 && cx <= W + rad * 1.2 &&
+                  cy >= -rad * 1.2 && cy <= H + rad * 1.2)) continue;
+            int inTol = 0;
+            for (const auto& pt : allPts) {
+                double d = std::fabs(std::hypot(pt.x - cx, pt.y - cy) - rad);
+                if (d <= edgeTol) ++inTol;
+            }
+            if (double(inTol) / double(allPts.size()) < 0.55) continue;
+            RingCover cvr = ringCover(core, glow, cx, cy, rad);
+            const double minCore = onlyBorder ? P::RING_CORE_FRAC
+                                              : std::max(0.40, P::RING_CORE_FRAC - 0.20);
+            if (cvr.vis < 10 || cvr.cf < minCore || cvr.gf < P::RING_GLOW_FRAC) continue;
+            bool nearExisting = false;
+            for (const auto& f : rings) {
+                const double dx = cx - f.cx, dy = cy - f.cy;
+                if (dx * dx + dy * dy < mdist * mdist) { nearExisting = true; break; }
+            }
+            if (nearExisting) continue;
+            const double score = cvr.cf + 0.5 * cvr.gf;
+            if (!hasBest || score > bestScore) {
+                hasBest = true;
+                bestScore = score; bestCx = cx; bestCy = cy; bestRad = rad;
+            }
+        }
+        if (hasBest) rings.push_back({bestCx, bestCy, bestRad});
+        else break;
+    }
+    return rings;
+}
+
+static cv::Mat ringsToRaw(cv::Size size, const std::vector<Ring>& rings, double geom = -1.0) {
     if (rings.empty()) return cv::Mat();
+    const double g = geom > 0.0 ? geom : geomOf(size.width);
+    const int thick = std::max(3, roundInt(P::RING_STROKE * g));
     cv::Mat m = cv::Mat::zeros(size, CV_8UC1);
     for (const auto& r : rings) {
-        cv::circle(m, cv::Point(roundInt(r.cx), roundInt(r.cy)), roundInt(r.r), cv::Scalar(255), P::RING_STROKE);
+        cv::circle(m, cv::Point(roundInt(r.cx), roundInt(r.cy)), roundInt(r.r), cv::Scalar(255), thick);
     }
     return m;
 }
@@ -757,18 +912,20 @@ static cv::Mat overlayRaw(const cv::Mat& panel) {
     return ringsToRaw(panel.size(), overlayRings(panel));
 }
 
-// 覆盖层晕边带：原始像素膨胀 OVERLAY_DILATE（用于已圈出分类/鬼影过滤/统计避让）
-static cv::Mat overlayHalo(const cv::Mat& raw) {
+// 覆盖层晕边带：原始像素膨胀 OVERLAY_DILATE（按画面宽度归一）
+static cv::Mat overlayHalo(const cv::Mat& raw, double geom = -1.0) {
+    const double g = geom > 0.0 ? geom : geomOf(raw.cols);
     cv::Mat out;
-    cv::dilate(raw, out, ellipseKernel(P::OVERLAY_DILATE));
+    cv::dilate(raw, out, ellipseKernel(std::max(3, roundInt(P::OVERLAY_DILATE * g))));
     return out;
 }
 
 // 覆盖层原始像素 → 描边 + 被封闭绿圈围住的内部区域（与 spot_diff.py overlay_filled 一致）。
-// 闭运算弥合抗锯齿/压缩断口，再按轮廓层级填充内孔；用于判断候选中心是否落在已有绿圈内部。
-static cv::Mat overlayFilled(const cv::Mat& raw) {
+static cv::Mat overlayFilled(const cv::Mat& raw, double geom = -1.0) {
+    const double g = geom > 0.0 ? geom : geomOf(raw.cols);
     cv::Mat closed;
-    cv::morphologyEx(raw, closed, cv::MORPH_CLOSE, ellipseKernel(P::OVERLAY_CLOSE_K));
+    cv::morphologyEx(raw, closed, cv::MORPH_CLOSE,
+                     ellipseKernel(std::max(3, roundInt(P::OVERLAY_CLOSE_K * g))));
     cv::Mat cc = closed.clone();
     std::vector<std::vector<cv::Point>> contours;
     std::vector<cv::Vec4i> hierarchy;
@@ -782,7 +939,8 @@ static cv::Mat overlayFilled(const cv::Mat& raw) {
     return out;
 }
 
-static cv::Mat computeDE(const cv::Mat& Aa, const cv::Mat& Ba, const cv::Mat& usable) {
+static cv::Mat computeDE(const cv::Mat& Aa, const cv::Mat& Ba, const cv::Mat& usable,
+                         cv::Mat* vecOut = nullptr) {
     cv::Mat X, Y;
     blur3(Aa, X);
     blur3(Ba, Y);
@@ -794,24 +952,33 @@ static cv::Mat computeDE(const cv::Mat& Aa, const cv::Mat& Ba, const cv::Mat& us
     Lb8.convertTo(Lb, CV_32FC3);
 
     const int h = Aa.rows, w = Aa.cols;
+    const double g = geomOf(w);
+    const int by0 = std::max(1, roundInt(6.0 * g));
+    const int by1 = std::max(1, roundInt(18.0 * g));
+    const int bx = std::max(1, roundInt(3.0 * g));
     cv::Mat dE(h, w, CV_32FC1, cv::Scalar(0));
+    cv::Mat vec;
+    if (vecOut) vec = cv::Mat::zeros(h, w, CV_32FC3);
     const float scale = 100.0f / 255.0f;
     for (int y = 0; y < h; ++y) {
         const cv::Vec3f* pa = La.ptr<cv::Vec3f>(y);
         const cv::Vec3f* pb = Lb.ptr<cv::Vec3f>(y);
         const uchar* urow = usable.ptr<uchar>(y);
         float* drow = dE.ptr<float>(y);
+        cv::Vec3f* vrow = vecOut ? vec.ptr<cv::Vec3f>(y) : nullptr;
         for (int x = 0; x < w; ++x) {
-            float v = 0.0f;
-            if (urow[x] != 0 && y >= 6 && y < h - 18 && x >= 3 && x < w - 3) {
-                float dl = pa[x][0] * scale - pb[x][0] * scale;
-                float da = pa[x][1] - pb[x][1];
-                float db = pa[x][2] - pb[x][2];
+            float v = 0.0f, dl = 0.0f, da = 0.0f, db = 0.0f;
+            if (urow[x] != 0 && y >= by0 && y < h - by1 && x >= bx && x < w - bx) {
+                dl = pa[x][0] * scale - pb[x][0] * scale;
+                da = pa[x][1] - pb[x][1];
+                db = pa[x][2] - pb[x][2];
                 v = std::sqrt(dl * dl + da * da + db * db);
             }
             drow[x] = v;
+            if (vrow) vrow[x] = cv::Vec3f(dl, da, db);
         }
     }
+    if (vecOut) *vecOut = std::move(vec);
     return dE;
 }
 
@@ -860,15 +1027,20 @@ static cv::Mat thresholdMask(const cv::Mat& dE, const cv::Mat& usable, double t)
 }
 
 static std::vector<Blob> detectCandidates(const cv::Mat& dE, const cv::Mat& usable,
-                                          double t_hi, double t_lo) {
+                                          double t_hi, double t_lo, double geom = 1.0) {
     std::vector<Blob> blobs;
     const int H = dE.rows, W = dE.cols;
+    const double g = geom;
+    const int minBox = ga(P::MIN_BOX_AREA, g);
+    const int minRaw = ga(P::MIN_RAW_PX, g);
+    const int smallMin = ga(P::SMALL_MIN_PX, g);
+    const int openK = gk(P::OPEN_K, g);
 
     // (a) strong threshold
     cv::Mat m_hi = thresholdMask(dE, usable, t_hi);
-    cv::morphologyEx(m_hi, m_hi, cv::MORPH_OPEN, rectKernel(P::OPEN_K));
+    cv::morphologyEx(m_hi, m_hi, cv::MORPH_OPEN, rectKernel(openK));
     cv::Mat md;
-    cv::dilate(m_hi, md, ellipseKernel(P::DILATE_K));
+    cv::dilate(m_hi, md, ellipseKernel(gk(P::DILATE_K, g)));
     {
         cv::Mat lab, stats, cents;
         int n = cv::connectedComponentsWithStats(md, lab, stats, cents, 8, CV_32S);
@@ -878,7 +1050,7 @@ static std::vector<Blob> detectCandidates(const cv::Mat& dE, const cv::Mat& usab
             int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
             int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
             int barea = stats.at<int>(i, cv::CC_STAT_AREA);
-            if (barea < P::MIN_BOX_AREA) continue;
+            if (barea < minBox) continue;
             cv::Rect rect(bx, by, bw, bh);
             cv::Mat labSl = lab(rect), mSl = m_hi(rect), dSl = dE(rect);
             int rawpx = 0, minx = W, miny = H, maxx = -1, maxy = -1;
@@ -902,12 +1074,12 @@ static std::vector<Blob> detectCandidates(const cv::Mat& dE, const cv::Mat& usab
                     }
                 }
             }
-            if (rawpx < P::SMALL_MIN_PX) continue;
-            if (rawpx < P::MIN_RAW_PX && peak < P::SMALL_PEAK_X * t_hi) continue;
+            if (rawpx < smallMin) continue;
+            if (rawpx < minRaw && peak < P::SMALL_PEAK_X * t_hi) continue;
             Blob b;
             b.x0 = minx; b.y0 = miny; b.x1 = maxx; b.y1 = maxy;
             b.rawpx = rawpx; b.peak = peak;
-            b.source = rawpx >= P::MIN_RAW_PX ? "hi" : "small";
+            b.source = rawpx >= minRaw ? "hi" : "small";
             b.pts = std::move(pts);
             blobs.push_back(std::move(b));
         }
@@ -916,9 +1088,9 @@ static std::vector<Blob> detectCandidates(const cv::Mat& dE, const cv::Mat& usab
     // (b) weak threshold, thick region only
     {
         cv::Mat m_lo = thresholdMask(dE, usable, t_lo);
-        cv::morphologyEx(m_lo, m_lo, cv::MORPH_OPEN, rectKernel(P::OPEN_K));
+        cv::morphologyEx(m_lo, m_lo, cv::MORPH_OPEN, rectKernel(openK));
         cv::Mat thick;
-        cv::erode(m_lo, thick, ellipseKernel(P::SUBTLE_ERODE));
+        cv::erode(m_lo, thick, ellipseKernel(gk(P::SUBTLE_ERODE, g)));
         cv::Mat lab2, stats2, cents2;
         int n2 = cv::connectedComponentsWithStats(m_lo, lab2, stats2, cents2, 8, CV_32S);
         for (int i = 1; i < n2; ++i) {
@@ -927,7 +1099,7 @@ static std::vector<Blob> detectCandidates(const cv::Mat& dE, const cv::Mat& usab
             int bw = stats2.at<int>(i, cv::CC_STAT_WIDTH);
             int bh = stats2.at<int>(i, cv::CC_STAT_HEIGHT);
             int barea = stats2.at<int>(i, cv::CC_STAT_AREA);
-            if (barea < std::max(P::MIN_RAW_PX, 200)) continue;
+            if (barea < std::max(minRaw, ga(200, g))) continue;
             cv::Rect rect(bx, by, bw, bh);
             cv::Mat lsl = lab2(rect), mdsl = md(rect), thsl = thick(rect), dsl = dE(rect);
             bool overlaps = false;
@@ -952,7 +1124,7 @@ static std::vector<Blob> detectCandidates(const cv::Mat& dE, const cv::Mat& usab
                 }
             }
             if (overlaps) continue;
-            if (thickCount < P::SUBTLE_MIN_PX) continue;
+            if (thickCount < ga(P::SUBTLE_MIN_PX, g)) continue;
             Blob b;
             b.x0 = minx; b.y0 = miny; b.x1 = maxx; b.y1 = maxy;
             b.rawpx = barea; b.peak = peak;
@@ -966,7 +1138,7 @@ static std::vector<Blob> detectCandidates(const cv::Mat& dE, const cv::Mat& usab
     {
         cv::Mat m_raw = thresholdMask(dE, usable, t_hi);
         cv::Mat mt_d;
-        cv::dilate(m_raw, mt_d, ellipseKernel(P::THIN_GAP_K));
+        cv::dilate(m_raw, mt_d, ellipseKernel(gk(P::THIN_GAP_K, g)));
         cv::Mat lab3, stats3, cents3;
         int n3 = cv::connectedComponentsWithStats(mt_d, lab3, stats3, cents3, 8, CV_32S);
         for (int i = 1; i < n3; ++i) {
@@ -1001,10 +1173,10 @@ static std::vector<Blob> detectCandidates(const cv::Mat& dE, const cv::Mat& usab
                 }
             }
             if (overlaps) continue;
-            if (rawpx < P::THIN_MIN_PX) continue;
+            if (rawpx < ga(P::THIN_MIN_PX, g)) continue;
             if (peak < P::THIN_PEAK_X * t_hi) continue;
 
-            const int pad = 40;
+            const int pad = roundInt(40.0 * g);
             int sy0 = std::max(0, by - pad), sy1 = std::min(H, by + bh + pad);
             int sx0 = std::max(0, bx - pad), sx1 = std::min(W, bx + bw + pad);
             cv::Mat sub = dE(cv::Rect(sx0, sy0, sx1 - sx0, sy1 - sy0));
@@ -1023,7 +1195,7 @@ static std::vector<Blob> detectCandidates(const cv::Mat& dE, const cv::Mat& usab
             int gx = bx + bestPx - sx0;
             int li = (gy >= 0 && gy < labs.rows && gx >= 0 && gx < labs.cols)
                          ? labs.at<int>(gy, gx) : 0;
-            if (li == 0 || statss.at<int>(li, cv::CC_STAT_AREA) < P::THIN_SUPPORT_MIN) continue;
+            if (li == 0 || statss.at<int>(li, cv::CC_STAT_AREA) < ga(P::THIN_SUPPORT_MIN, g)) continue;
 
             int minx = W, miny = H, maxx = -1, maxy = -1;
             for (const auto& pt : pts) {
@@ -1043,8 +1215,8 @@ static std::vector<Blob> detectCandidates(const cv::Mat& dE, const cv::Mat& usab
     {
         double midT = P::MID_K * t_hi;
         cv::Mat m_mid = thresholdMask(dE, usable, midT);
-        cv::morphologyEx(m_mid, m_mid, cv::MORPH_OPEN, rectKernel(P::OPEN_K));
-        cv::morphologyEx(m_mid, m_mid, cv::MORPH_CLOSE, ellipseKernel(P::MID_CLOSE_K));
+        cv::morphologyEx(m_mid, m_mid, cv::MORPH_OPEN, rectKernel(openK));
+        cv::morphologyEx(m_mid, m_mid, cv::MORPH_CLOSE, ellipseKernel(gk(P::MID_CLOSE_K, g)));
         cv::Mat covered = cv::Mat::zeros(H, W, CV_8UC1);
         for (const auto& b : blobs) {
             int y0 = std::max(0, b.y0), y1 = std::min(H, b.y1 + 1);
@@ -1059,9 +1231,10 @@ static std::vector<Blob> detectCandidates(const cv::Mat& dE, const cv::Mat& usab
             int bw = stats4.at<int>(i, cv::CC_STAT_WIDTH);
             int bh = stats4.at<int>(i, cv::CC_STAT_HEIGHT);
             int barea = stats4.at<int>(i, cv::CC_STAT_AREA);
-            if (barea < P::MID_MIN_AREA) continue;
-            if (bx <= P::MID_EDGE_PAD || by <= P::MID_EDGE_PAD ||
-                bx + bw >= W - P::MID_EDGE_PAD || by + bh >= H - P::MID_EDGE_PAD) continue;
+            if (barea < ga(P::MID_MIN_AREA, g)) continue;
+            const int midEdge = std::max(1, roundInt(P::MID_EDGE_PAD * g));
+            if (bx <= midEdge || by <= midEdge ||
+                bx + bw >= W - midEdge || by + bh >= H - midEdge) continue;
             cv::Rect rect(bx, by, bw, bh);
             cv::Mat lsl = lab4(rect), covsl = covered(rect), dsl = dE(rect);
             int coverCount = 0, rawpx = 0;
@@ -1087,7 +1260,7 @@ static std::vector<Blob> detectCandidates(const cv::Mat& dE, const cv::Mat& usab
                 }
             }
             if (coverCount > P::MID_COVER_FRAC * barea) continue;
-            if (rawpx < P::SMALL_MIN_PX) continue;
+            if (rawpx < smallMin) continue;
             Blob b;
             b.x0 = minx; b.y0 = miny; b.x1 = maxx; b.y1 = maxy;
             b.rawpx = rawpx; b.peak = peak;
@@ -1788,6 +1961,253 @@ static bool decodeBytes(const std::vector<unsigned char>& bytes, cv::Mat& img, s
 
 // ---------------- public API ----------------
 
+static cv::Mat localNoiseMap(const cv::Mat& dE, const cv::Mat& usable,
+                             double med0, double sig0, double g, double tHiMin, double tHiMax) {
+    const int H = dE.rows, W = dE.cols;
+    const int tile = std::max(16, roundInt(P::LOCAL_TILE * g));
+    const int gh = std::max(1, (H + tile - 1) / tile);
+    const int gw = std::max(1, (W + tile - 1) / tile);
+    cv::Mat tiles(gh, gw, CV_32FC1);
+    const int minCnt = std::max(24, roundInt(P::LOCAL_MIN_FRAC * tile * tile));
+    for (int gy = 0; gy < gh; ++gy) {
+        int y0 = gy * tile, y1 = std::min(H, (gy + 1) * tile);
+        for (int gx = 0; gx < gw; ++gx) {
+            int x0 = gx * tile, x1 = std::min(W, (gx + 1) * tile);
+            std::vector<double> vals;
+            vals.reserve((y1 - y0) * (x1 - x0));
+            for (int y = y0; y < y1; ++y) {
+                const float* dr = dE.ptr<float>(y);
+                const uchar* ur = usable.ptr<uchar>(y);
+                for (int x = x0; x < x1; ++x) if (ur[x]) vals.push_back(dr[x]);
+            }
+            double v;
+            if (int(vals.size()) < minCnt) {
+                v = med0 + P::K_HI * sig0;
+            } else {
+                double m = medianOf(vals);
+                std::vector<double> dev;
+                dev.reserve(vals.size());
+                for (double q : vals) dev.push_back(std::abs(q - m));
+                double s = 1.4826 * medianOf(dev);
+                v = m + P::K_HI * s;
+            }
+            tiles.at<float>(gy, gx) = static_cast<float>(std::max(tHiMin, std::min(tHiMax, v)));
+        }
+    }
+    cv::Mat out;
+    cv::resize(tiles, out, cv::Size(W, H), 0.0, 0.0, cv::INTER_LINEAR);
+    return out;
+}
+
+static double meanAbsDiff(const cv::Mat& a, const cv::Mat& b) {
+    if (a.size() != b.size() || a.empty()) return 0.0;
+    long long sum = 0, n = 0;
+    for (int y = 0; y < a.rows; ++y) {
+        const uchar* pa = a.ptr<uchar>(y);
+        const uchar* pb = b.ptr<uchar>(y);
+        for (int x = 0; x < a.cols; ++x) {
+            sum += std::abs(int(pa[x]) - int(pb[x]));
+            ++n;
+        }
+    }
+    return n > 0 ? double(sum) / double(n) : 0.0;
+}
+
+static bool isShiftGhost(const cv::Mat& gA, const cv::Mat& gB,
+                         int x0, int y0, int x1, int y1,
+                         double peak, double tHi, double g) {
+    if (peak >= P::GHOST_SHIFT_PEAK_X * tHi) return false;
+    const int pad = std::max(2, roundInt(6.0 * g));
+    const int H = gA.rows, W = gA.cols;
+    x0 = std::max(1, x0 - pad); y0 = std::max(1, y0 - pad);
+    x1 = std::min(W - 2, x1 + pad); y1 = std::min(H - 2, y1 + pad);
+    if (x1 <= x0 || y1 <= y0) return false;
+    cv::Rect r0(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+    cv::Mat pa = gA(r0);
+    const double base = meanAbsDiff(pa, gB(r0));
+    if (base < 1e-3) return false;
+    double best = base;
+    const int dirs[8][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}, {-1, -1}, {-1, 1}, {1, -1}, {1, 1}};
+    for (const auto& d : dirs) {
+        cv::Rect rs(x0 + d[1], y0 + d[0], x1 - x0 + 1, y1 - y0 + 1);
+        if (rs.x < 0 || rs.y < 0 || rs.x + rs.width > W || rs.y + rs.height > H) continue;
+        best = std::min(best, meanAbsDiff(pa, gB(rs)));
+    }
+    return best <= P::GHOST_SHIFT_RATIO * base;
+}
+
+static std::vector<Spot> rescueSpots(const cv::Mat& dE, const cv::Mat& vecDiff,
+                                     const cv::Mat& usable, const cv::Mat& validStat,
+                                     const std::vector<Ring>& rings, const std::vector<Spot>& spots,
+                                     double tHi, double tLo, const Thresholds& stats,
+                                     double g, const cv::Mat& gA, const cv::Mat& gB, int need) {
+    std::vector<Spot> picked;
+    if (need <= 0) return picked;
+    const int H = dE.rows, W = dE.cols;
+    cv::Mat loc = localNoiseMap(dE, validStat, stats.med, stats.sigma, g,
+                                P::T_HI_MIN, P::T_HI_MAX);
+    cv::Mat excl = cv::Mat::zeros(H, W, CV_8UC1);
+    for (const auto& r : rings) {
+        cv::circle(excl, cv::Point(roundInt(r.cx), roundInt(r.cy)),
+                   roundInt(r.r + P::EXIST_MARGIN * g), cv::Scalar(255), cv::FILLED);
+    }
+    for (const auto& s : spots) {
+        cv::circle(excl, cv::Point(roundInt(s.cx), roundInt(s.cy)),
+                   roundInt(s.r + 8.0 * g), cv::Scalar(255), cv::FILLED);
+    }
+    cv::Mat mask = cv::Mat::zeros(H, W, CV_8UC1);
+    for (int y = 0; y < H; ++y) {
+        const float* dr = dE.ptr<float>(y);
+        const float* lr = loc.ptr<float>(y);
+        const uchar* ur = usable.ptr<uchar>(y);
+        const uchar* er = excl.ptr<uchar>(y);
+        uchar* mr = mask.ptr<uchar>(y);
+        for (int x = 0; x < W; ++x) {
+            double thr = std::max(std::min(tHi, double(lr[x])) * P::RESCUE_K,
+                                  tLo * P::RESCUE_MIN_MULT);
+            thr = std::min(thr, tHi * 0.95);
+            if (ur[x] && !er[x] && double(dr[x]) > thr) mr[x] = 255;
+        }
+    }
+    cv::Mat md;
+    cv::dilate(mask, md, ellipseKernel(gk(P::RESCUE_DILATE, g)));
+    cv::Mat lab, st, cents;
+    int n = cv::connectedComponentsWithStats(md, lab, st, cents, 8, CV_32S);
+    const int minPx = std::max(8, ga(P::RESCUE_MIN_PX, g));
+    const int minBox = std::max(30, ga(40, g));
+    const int maxBox = std::max(200, ga(P::RESCUE_MAX_BOX, g));
+    std::vector<Spot> cands;
+    const bool hasVec = !vecDiff.empty() && vecDiff.type() == CV_32FC3;
+    for (int i = 1; i < n; ++i) {
+        int bx = st.at<int>(i, cv::CC_STAT_LEFT);
+        int by = st.at<int>(i, cv::CC_STAT_TOP);
+        int bw = st.at<int>(i, cv::CC_STAT_WIDTH);
+        int bh = st.at<int>(i, cv::CC_STAT_HEIGHT);
+        int barea = st.at<int>(i, cv::CC_STAT_AREA);
+        if (barea < minBox || barea > maxBox) continue;
+        cv::Rect rect(bx, by, bw, bh);
+        cv::Mat lsl = lab(rect), msl = mask(rect), dsl = dE(rect);
+        int rawpx = 0;
+        double peak = 0.0, sumVal = 0.0, sumX = 0.0, sumY = 0.0, sumZ = 0.0, sumNorm = 0.0;
+        for (int yy = 0; yy < bh; ++yy) {
+            const int* lr = lsl.ptr<int>(yy);
+            const uchar* mr = msl.ptr<uchar>(yy);
+            const float* dr = dsl.ptr<float>(yy);
+            for (int xx = 0; xx < bw; ++xx) {
+                if (lr[xx] != i || !mr[xx]) continue;
+                ++rawpx;
+                double v = dr[xx];
+                peak = std::max(peak, v);
+                sumVal += v;
+                if (hasVec) {
+                    const cv::Vec3f& vv = vecDiff.at<cv::Vec3f>(by + yy, bx + xx);
+                    sumX += vv[0]; sumY += vv[1]; sumZ += vv[2];
+                    sumNorm += std::sqrt(double(vv[0] * vv[0] + vv[1] * vv[1] + vv[2] * vv[2]));
+                }
+            }
+        }
+        if (rawpx < minPx || peak < 0.90 * tHi) continue;
+        const double hiThr = std::max(0.78 * peak, 0.82 * tHi);
+        int highCount = 0, hx0 = W, hy0 = H, hx1 = -1, hy1 = -1;
+        std::vector<cv::Point2f> highPts;
+        std::vector<cv::Point2f> allPts;
+        for (int yy = 0; yy < bh; ++yy) {
+            const int* lr = lsl.ptr<int>(yy);
+            const uchar* mr = msl.ptr<uchar>(yy);
+            const float* dr = dsl.ptr<float>(yy);
+            for (int xx = 0; xx < bw; ++xx) {
+                if (lr[xx] != i || !mr[xx]) continue;
+                int gx = bx + xx, gy = by + yy;
+                allPts.emplace_back(float(gx), float(gy));
+                if (double(dr[xx]) >= hiThr) {
+                    ++highCount;
+                    highPts.emplace_back(float(gx), float(gy));
+                    hx0 = std::min(hx0, gx); hx1 = std::max(hx1, gx);
+                    hy0 = std::min(hy0, gy); hy1 = std::max(hy1, gy);
+                }
+            }
+        }
+        if (highCount < 6) {
+            highPts = allPts;
+            hx0 = W; hy0 = H; hx1 = -1; hy1 = -1;
+            for (const auto& pt : highPts) {
+                hx0 = std::min(hx0, int(pt.x)); hx1 = std::max(hx1, int(pt.x));
+                hy0 = std::min(hy0, int(pt.y)); hy1 = std::max(hy1, int(pt.y));
+            }
+        }
+        if (highPts.empty() || hx1 < hx0 || hy1 < hy0) continue;
+        cv::Point2f center;
+        float cr = 0.0f;
+        cv::minEnclosingCircle(highPts, center, cr);
+        const double cx = center.x, cy = center.y;
+        const double rad = std::max(double(P::MIN_RADIUS) * g, double(cr) + P::CIRCLE_MARGIN * g);
+        if (cx < 2 || cy < 2 || cx >= W - 2 || cy >= H - 2) continue;
+        if (excl.at<uchar>(roundInt(cy), roundInt(cx))) continue;
+        double coh = 0.0, meanNorm = 0.0;
+        if (hasVec && rawpx > 0) {
+            double mag = std::sqrt(sumX * sumX + sumY * sumY + sumZ * sumZ);
+            meanNorm = sumNorm / rawpx;
+            coh = std::min(1.2, std::max(0.0, mag / (meanNorm + 1e-6)));
+        }
+        const int cw = std::max(1, hx1 - hx0 + 1), ch = std::max(1, hy1 - hy0 + 1);
+        const double aspect = double(std::max(cw, ch)) / double(std::min(cw, ch));
+        const double meanVal = sumVal / std::max(1, rawpx);
+        const double score = qualityScoreB(rawpx, peak, coh, aspect, meanVal, tHi);
+        if (score < P::RESCUE_MIN_SCORE) continue;
+        if (isShiftGhost(gA, gB, hx0, hy0, hx1, hy1, peak, tHi, g)) continue;
+        Spot s;
+        s.cx = cx; s.cy = cy; s.r = rad;
+        s.bx0 = hx0; s.by0 = hy0; s.bx1 = hx1; s.by1 = hy1;
+        s.peak = peak; s.rawpx = rawpx; s.parts = 1;
+        s.subtle = false; s.small = true; s.thin = false; s.existing = false;
+        s.rescued = true; s.score = score;
+        cands.push_back(s);
+    }
+    std::stable_sort(cands.begin(), cands.end(), [](const Spot& a, const Spot& b) {
+        return a.score > b.score;
+    });
+    for (const auto& s : cands) {
+        if (int(picked.size()) >= need) break;
+        bool dup = false;
+        for (const auto& p : picked) {
+            const double dx = s.cx - p.cx, dy = s.cy - p.cy;
+            const double lim = 0.6 * (s.r + p.r);
+            if (dx * dx + dy * dy < lim * lim) { dup = true; break; }
+        }
+        if (!dup) picked.push_back(s);
+    }
+    return picked;
+}
+
+static double spotQualityScoreCpp(const Spot& s, const cv::Mat& vecDiff, double tHi) {
+    if (s.score > 0.0) return s.score;
+    double coh = 0.0, meanNorm = s.peak;
+    if (!vecDiff.empty() && vecDiff.type() == CV_32FC3) {
+        int x0 = std::max(0, s.bx0), y0 = std::max(0, s.by0);
+        int x1 = std::min(vecDiff.cols - 1, s.bx1), y1 = std::min(vecDiff.rows - 1, s.by1);
+        long long cnt = 0;
+        double sx = 0.0, sy = 0.0, sz = 0.0, sn = 0.0;
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+                const cv::Vec3f& v = vecDiff.at<cv::Vec3f>(y, x);
+                double n = std::sqrt(double(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]));
+                if (n > 0.5 * tHi) {
+                    ++cnt; sx += v[0]; sy += v[1]; sz += v[2]; sn += n;
+                }
+            }
+        }
+        if (cnt > 0) {
+            meanNorm = sn / double(cnt);
+            coh = std::min(1.2, std::max(0.0, std::sqrt(sx * sx + sy * sy + sz * sz) / (sn + 1e-6)));
+        } else {
+            meanNorm = 0.0;
+        }
+    }
+    const int cw = std::max(1, s.bx1 - s.bx0 + 1), ch = std::max(1, s.by1 - s.by0 + 1);
+    const double aspect = double(std::max(cw, ch)) / double(std::min(cw, ch));
+    return qualityScoreB(s.rawpx, s.peak, coh, aspect, meanNorm, tHi);
+}
+
 DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
     auto t0 = std::chrono::steady_clock::now();
     DetectionResult res;
@@ -1807,6 +2227,7 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
     res.panelB = ps.b;
     const PanelRect& pA = ps.a;
     const PanelRect& pB = ps.b;
+    Slots slotsEarly = readStatusSlots(bgr, pA.y0);
     cv::Mat A = bgr(cv::Rect(pA.x0, pA.y0, pA.x1 - pA.x0 + 1, pA.y1 - pA.y0 + 1)).clone();
     cv::Mat B = bgr(cv::Rect(pB.x0, pB.y0, pB.x1 - pB.x0 + 1, pB.y1 - pB.y0 + 1)).clone();
 
@@ -1817,6 +2238,7 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
     }
     res.method = al.method;
     res.info = al.info;
+    const double geom = geomOf(al.A.cols);
 
     cv::Mat valid;
     if (al.hasValid) {
@@ -1829,19 +2251,33 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
     cv::Mat ovUnion;
     cv::Mat ovRawUnion;
     std::vector<Ring> ovRingsUnion;
+    int ringsRecovered = 0;
     if (useOverlayMask) {
         for (int which = 0; which < 2; ++which) {
             const cv::Mat& panel = which == 0 ? al.A : al.B;
             std::vector<Ring> rings = overlayRings(panel);
+            // 槽位闭环①：顶部 ✓ 数大于识别环数时，先边界残缺弧恢复，再多尺度回退
+            if (slotsEarly.valid && slotsEarly.check > int(rings.size())) {
+                const int target = std::min(48, slotsEarly.check);
+                const size_t before = rings.size();
+                rings = recoverBorderRings(panel, rings, target, geom, true);
+                if (int(rings.size()) < target) {
+                    rings = recoverBorderRings(panel, rings, target, geom, false);
+                }
+                ringsRecovered += int(rings.size() - before);
+                if (int(rings.size()) < target) {
+                    rings = mergeRingLists(rings, overlayRings(panel, P::RING_SCALE_FALLBACK), geom);
+                }
+            }
             if (rings.empty()) continue;
             ovRingsUnion.insert(ovRingsUnion.end(), rings.begin(), rings.end());
-            cv::Mat raw = ringsToRaw(panel.size(), rings);
+            cv::Mat raw = ringsToRaw(panel.size(), rings, geom);
             if (ovRawUnion.empty()) ovRawUnion = raw.clone();
             else cv::bitwise_or(ovRawUnion, raw, ovRawUnion);
             cv::Mat mValid;
-            cv::dilate(raw, mValid, ellipseKernel(P::OVERLAY_VALID_DILATE));
+            cv::dilate(raw, mValid, ellipseKernel(std::max(3, roundInt(P::OVERLAY_VALID_DILATE * geom))));
             valid.setTo(0, mValid);
-            cv::Mat halo = overlayHalo(raw);
+            cv::Mat halo = overlayHalo(raw, geom);
             validStat.setTo(0, halo);
             if (ovUnion.empty()) ovUnion = halo.clone();
             else cv::bitwise_or(ovUnion, halo, ovUnion);
@@ -1849,15 +2285,18 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
         }
     }
 
-    cv::Mat dE = computeDE(al.A, al.B, valid);
+    cv::Mat vecDiff;
+    cv::Mat dE = computeDE(al.A, al.B, valid, &vecDiff);
     Thresholds th = adaptiveThresholds(dE, validStat);
-    std::vector<Blob> blobs = detectCandidates(dE, valid, th.t_hi, th.t_lo);
+    std::vector<Blob> blobs = detectCandidates(dE, valid, th.t_hi, th.t_lo, geom);
 
     cv::Mat edgeMap = cv::Mat::zeros(al.A.size(), CV_8UC1);
+    cv::Mat grayA, grayB;
     for (int which = 0; which < 2; ++which) {
         cv::Mat g = grayOf(which == 0 ? al.A : al.B);
         cv::Mat gb;
         cv::GaussianBlur(g, gb, cv::Size(3, 3), 0.0);
+        if (which == 0) grayA = gb; else grayB = gb;
         cv::Mat edges;
         cv::Canny(gb, edges, 40, 110);
         cv::bitwise_or(edgeMap, edges, edgeMap);
@@ -1917,12 +2356,14 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
             cv::minEnclosingCircle(pf, center, radius);
             s.cx = center.x;
             s.cy = center.y;
-            s.r = std::max<double>(P::MIN_RADIUS, double(radius) + P::CIRCLE_MARGIN);
+            s.r = std::max<double>(P::MIN_RADIUS * geom,
+                                   double(radius) + P::CIRCLE_MARGIN * geom);
         } else {
             int w_ = g.x1 - g.x0 + 1, h_ = g.y1 - g.y0 + 1;
             s.cx = (g.x0 + g.x1) / 2.0;
             s.cy = (g.y0 + g.y1) / 2.0;
-            s.r = std::max<double>(P::MIN_RADIUS, 0.5 * std::max(w_, h_) + P::CIRCLE_MARGIN);
+            s.r = std::max<double>(P::MIN_RADIUS * geom,
+                                   0.5 * std::max(w_, h_) + P::CIRCLE_MARGIN * geom);
         }
         s.bx0 = g.x0; s.by0 = g.y0; s.bx1 = g.x1; s.by1 = g.y1;
         s.peak = g.peak;
@@ -1932,17 +2373,20 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
         s.small = g.small;
         s.thin = g.thin;
         s.existing = false;
+        s.rescued = false;
+        s.score = 0.0;
         if (!ovRingsUnion.empty()) {     // 候选中心落在原画已圈出绿圈圆盘内 → 老差异
             for (const auto& ring : ovRingsUnion) {
                 const double dx = s.cx - ring.cx, dy = s.cy - ring.cy;
-                const double reach = ring.r + P::EXIST_MARGIN;
+                const double reach = ring.r + P::EXIST_MARGIN * geom;
                 if (dx * dx + dy * dy <= reach * reach) {
                     s.existing = true;
                     break;
                 }
             }
         }
-        if (!s.existing && !ovUnion.empty() && g.rawpx < P::EXIST_NOISE_PX) {
+        const int existNoise = std::max(8, ga(P::EXIST_NOISE_PX, geom));
+        if (!s.existing && !ovUnion.empty() && g.rawpx < existNoise) {
             // 极弱碎噪声（圈边/对齐残差）贴近绿圈时仍按邻近描边重叠兜底压掉，避免多出假红圈
             int xs0 = std::max(0, int(s.cx - s.r));
             int xs1 = std::min(Wa, int(s.cx + s.r) + 1);
@@ -1952,10 +2396,48 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
                 cv::Mat roi = ovUnion(cv::Rect(xs0, ys0, xs1 - xs0, ys1 - ys0));
                 int ovPx = cv::countNonZero(roi);
                 double ovRatio = double(ovPx) / double(roi.cols * roi.rows);
-                s.existing = ovPx >= P::EXIST_MIN_PX && ovRatio >= P::EXIST_MIN_RATIO;
+                s.existing = ovPx >= ga(P::EXIST_MIN_PX, geom) && ovRatio >= P::EXIST_MIN_RATIO;
             }
         }
         spots.push_back(s);
+    }
+
+    // 槽位闭环②：新差异数量按顶部 ? 对齐——不足用局部噪声+多特征救援，超额按质量裁剪最低分
+    int rescuedCount = 0, trimmedCount = 0;
+    const bool slotsReliable = slotsEarly.valid &&
+        !(slotsEarly.check == 0 && ovRingsUnion.size() >= 3);
+    if (slotsReliable) {
+        std::vector<Spot> newSpots;
+        for (const auto& s : spots) if (!s.existing) newSpots.push_back(s);
+        const int qwant = slotsEarly.question;
+        if (int(newSpots.size()) < qwant) {
+            std::vector<Spot> extra = rescueSpots(dE, vecDiff, valid, validStat, ovRingsUnion, spots,
+                                                  th.t_hi, th.t_lo, th, geom, grayA, grayB,
+                                                  qwant - int(newSpots.size()));
+            rescuedCount = int(extra.size());
+            spots.insert(spots.end(), extra.begin(), extra.end());
+        } else if (int(newSpots.size()) > qwant) {
+            std::vector<std::pair<double, int>> scored;   // (score, spot index)
+            scored.reserve(newSpots.size());
+            for (size_t i = 0; i < spots.size(); ++i) {
+                if (spots[i].existing) continue;
+                spots[i].score = spotQualityScoreCpp(spots[i], vecDiff, th.t_hi);
+                scored.emplace_back(spots[i].score, int(i));
+            }
+            std::stable_sort(scored.begin(), scored.end(),
+                             [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
+                                 return a.first > b.first;
+                             });
+            std::vector<uchar> keep(spots.size(), 0);
+            for (int i = 0; i < std::min<int>(qwant, int(scored.size())); ++i) keep[scored[i].second] = 1;
+            std::vector<Spot> kept;
+            kept.reserve(spots.size());
+            for (size_t i = 0; i < spots.size(); ++i) {
+                if (spots[i].existing || keep[i]) kept.push_back(spots[i]);
+                else ++trimmedCount;
+            }
+            spots.swap(kept);
+        }
     }
 
     res.spots = std::move(spots);
@@ -1968,7 +2450,10 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
     res.noise_med = th.med;
     res.noise_sigma = th.sigma;
     res.overlay = ovUsed;
-    res.slots = readStatusSlots(bgr, pA.y0);
+    res.slots = slotsEarly;
+    res.ringsRecovered = ringsRecovered;
+    res.rescued = rescuedCount;
+    res.trimmed = trimmedCount;
     auto t1 = std::chrono::steady_clock::now();
     res.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return res;

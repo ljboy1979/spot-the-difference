@@ -89,6 +89,10 @@ int main(int argc, char** argv) {
     }
     std::cout << "最终差异 " << r.spots.size() << " 处：原画已圈出 " << existing
               << " 处，新检出 " << fresh << " 处\n";
+    if (r.ringsRecovered || r.rescued || r.trimmed) {
+        std::cout << "槽位闭环: 边界补环 " << r.ringsRecovered
+                  << ", 救援补新 " << r.rescued << ", 超额裁剪 " << r.trimmed << "\n";
+    }
     // 按绘制顺序编号打印（与 draw 一致）
     std::vector<spotdiff::Spot> drawList;
     for (const auto& s : r.spots) if (drawAll || !s.existing) drawList.push_back(s);

@@ -87,6 +87,25 @@ struct Params {
     static constexpr double GHOST_HALO_FRAC   = 0.85;
     static constexpr double OVERLAY_BARRIER_FRAC = 0.15; // 合并间隙内覆盖层像素占比 ≥ 该值则禁止跨绿圈合并
     static constexpr int    OVERLAY_CLOSE_K   = 5;   // 闭合绿圈描边小缺口的闭运算核；闭合后取内孔 = 绿圈包围区域
+
+    // ---- 自适应/槽位闭环参数（与 spot_diff.py 同源）----
+    static constexpr double GEOM_REF_W        = 1279.0;
+    static constexpr double GEOM_MIN          = 0.5;
+    static constexpr double GEOM_MAX          = 2.0;
+    static constexpr double RING_SCALE_FALLBACK = 0.40;
+    static constexpr double BORDER_BAND       = 40.0;
+    static constexpr int    BORDER_MIN_PX     = 20;
+    static constexpr double BORDER_FIT_TOL    = 8.0;
+    static constexpr int    LOCAL_TILE        = 64;
+    static constexpr double LOCAL_MIN_FRAC    = 0.60;
+    static constexpr double RESCUE_K          = 0.72;
+    static constexpr double RESCUE_MIN_MULT   = 1.15;
+    static constexpr int    RESCUE_DILATE     = 9;
+    static constexpr int    RESCUE_MIN_PX     = 12;
+    static constexpr int    RESCUE_MAX_BOX    = 4200;
+    static constexpr double RESCUE_MIN_SCORE  = 7.0;
+    static constexpr double GHOST_SHIFT_RATIO = 0.55;
+    static constexpr double GHOST_SHIFT_PEAK_X = 1.6;
 };
 
 struct Spot {
@@ -101,6 +120,8 @@ struct Spot {
     bool small = false;
     bool thin = false;
     bool existing = false;
+    bool rescued = false;
+    double score = 0.0;
 };
 
 struct Slots {
@@ -126,6 +147,9 @@ struct DetectionResult {
     Slots slots;
     PanelRect panelA, panelB;
     int posAx = 0, posAy = 0, posBx = 0, posBy = 0;
+    int ringsRecovered = 0;
+    int rescued = 0;
+    int trimmed = 0;
     double ms = 0.0;
     std::string error;
 };

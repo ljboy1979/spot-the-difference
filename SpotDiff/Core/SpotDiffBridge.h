@@ -37,6 +37,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) NSInteger slotTotal;
 @property (nonatomic, readonly) NSInteger slotCheck;
 @property (nonatomic, readonly) NSInteger slotQuestion;
+@property (nonatomic, readonly) NSInteger ringsRecovered;
+@property (nonatomic, readonly) NSInteger rescuedCount;
+@property (nonatomic, readonly) NSInteger trimmedCount;
 @property (nonatomic, readonly, copy) NSString *slotInfo;
 @property (nonatomic, readonly) NSInteger panelAX0;
 @property (nonatomic, readonly) NSInteger panelAY0;
