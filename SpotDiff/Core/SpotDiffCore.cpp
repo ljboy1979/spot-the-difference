@@ -129,54 +129,152 @@ struct PanelSplit {
     PanelRect a, b;
 };
 
-// 定位顶部状态条成排绿色圆徽章的最下缘（无徽章返回 false）。
-// 防止面板切分把状态条/心数计时 UI 误并进上画面，导致槽位窗口偏移读不到徽章。
-static bool statusBadgeBottom(const cv::Mat& img, int& outBottom) {
-    outBottom = -1;
+struct SlotBadgeCand {
+    char kind;             // 'G' = 绿色已找到圆，'Q' = 灰色待找圆
+    double cx, cy;
+    int x0, y0, w, h, area;
+    double fill;
+};
+
+
+// 在截图上半区独立搜索所有圆形槽位徽章候选（不再依赖面板起点/固定搜索窗口）。
+// 绿圆 = 已找到 ✓，灰圆 = 待找 ?；按实心圆形几何特征筛选。
+static std::vector<SlotBadgeCand> slotBadgeCandidates(const cv::Mat& img, double& sc) {
+    std::vector<SlotBadgeCand> out;
     const int H = img.rows, W = img.cols;
-    if (H < 60 || W < 60) return false;
-    const double sc = std::max(0.35, std::min(8.0, double(W) / 1279.0));
-    cv::Mat gm = cv::Mat::zeros(H, W, CV_8UC1);
-    for (int y = 0; y < H; ++y) {
+    sc = std::max(0.35, std::min(8.0, double(W) / 1279.0));
+    if (H < 60 || W < 60) return out;
+    const int top = std::min(H, std::max(60, int(std::lround(H * 0.50))));
+    cv::Mat gm = cv::Mat::zeros(top, W, CV_8UC1);
+    cv::Mat qm = cv::Mat::zeros(top, W, CV_8UC1);
+    for (int y = 0; y < top; ++y) {
         const cv::Vec3b* row = img.ptr<cv::Vec3b>(y);
-        uchar* mr = gm.ptr<uchar>(y);
+        uchar* gp = gm.ptr<uchar>(y);
+        uchar* qp = qm.ptr<uchar>(y);
         for (int x = 0; x < W; ++x) {
             const int b = row[x][0], g = row[x][1], r = row[x][2];
-            const int mxrb = std::max(r, b);
-            if (g - mxrb > 30 && g > 80) mr[x] = 255;
+            const int mx = std::max({b, g, r}), mn = std::min({b, g, r});
+            if (g - std::max(r, b) > 30 && g > 80) gp[x] = 255;
+            if (mx < 235 && mx > 90 && (mx - mn) < 25) qp[x] = 255;
         }
     }
-    cv::Mat labels, stats, cents;
-    int n = cv::connectedComponentsWithStats(gm, labels, stats, cents, 8);
-    struct BadgeComp { double cx, cy; int bot; };
-    std::vector<BadgeComp> comps;
-    const double gdmin = 45.0 * sc, gdmax = 100.0 * sc;
-    const double gamin = 1200.0 * sc * sc, gamax = 6500.0 * sc * sc;
-    for (int i = 1; i < n; ++i) {
-        int x = stats.at<int>(i, cv::CC_STAT_LEFT);
-        int y = stats.at<int>(i, cv::CC_STAT_TOP);
-        int w = stats.at<int>(i, cv::CC_STAT_WIDTH);
-        int h = stats.at<int>(i, cv::CC_STAT_HEIGHT);
-        int area = stats.at<int>(i, cv::CC_STAT_AREA);
-        double cx = cents.at<double>(i, 0), cy = cents.at<double>(i, 1);
-        if (cy > H * 0.45) continue;
-        if (!(w >= gdmin && w <= gdmax && h >= gdmin && h <= gdmax)) continue;
-        if (!(area >= gamin && area <= gamax)) continue;
-        double ratio = double(w) / double(std::max(1, h));
-        if (!(ratio >= 0.75 && ratio <= 1.33)) continue;
-        comps.push_back({cx, cy, y + h});
-    }
-    std::vector<BadgeComp> best;
-    for (const auto& c : comps) {
-        std::vector<BadgeComp> band;
-        for (const auto& t : comps) {
-            if (std::fabs(t.cy - c.cy) <= 25.0 * sc) band.push_back(t);
+    // 清掉外圈 2px：截图/窗口的 1px 竖直边框会把贴边徽章连通成细长条而漏数
+    auto clearBorder = [&](cv::Mat& m) {
+        for (int y = 0; y < m.rows; ++y) {
+            uchar* p = m.ptr<uchar>(y);
+            if (y < 2 || y >= m.rows - 2) { std::memset(p, 0, m.cols); continue; }
+            p[0] = p[1] = 0;
+            if (m.cols >= 2) { p[m.cols - 2] = p[m.cols - 1] = 0; }
         }
-        if (band.size() > best.size()) best = band;
+    };
+    clearBorder(gm);
+    clearBorder(qm);
+    const double minD = 44.0 * sc, maxD = 105.0 * sc;
+    for (int which = 0; which < 2; ++which) {
+        const char kind = which == 0 ? 'G' : 'Q';
+        const cv::Mat& mask = which == 0 ? gm : qm;
+        cv::Mat lab, stats, cents;
+        int n = cv::connectedComponentsWithStats(mask, lab, stats, cents, 8, CV_32S);
+        for (int i = 1; i < n; ++i) {
+            int x = stats.at<int>(i, cv::CC_STAT_LEFT);
+            int y = stats.at<int>(i, cv::CC_STAT_TOP);
+            int w = stats.at<int>(i, cv::CC_STAT_WIDTH);
+            int h = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+            int area = stats.at<int>(i, cv::CC_STAT_AREA);
+            if (!(w >= minD && w <= maxD && h >= minD && h <= maxD)) continue;
+            double ratio = double(w) / double(std::max(1, h));
+            if (ratio < 0.72 || ratio > 1.39) continue;
+            double fill = double(area) / double(std::max(1, w * h));
+            if (fill < 0.55 || fill > 0.86) continue;
+            out.push_back({kind, cents.at<double>(i, 0), cents.at<double>(i, 1),
+                           x, y, w, h, area, fill});
+        }
     }
-    if (best.size() < 3) return false;
+    return out;
+}
+
+// 从候选圆中挑出“同一横排”的一行（数量最多 + 间距规整 + 位置更靠上）
+static std::vector<SlotBadgeCand> pickBadgeRow(const std::vector<SlotBadgeCand>& cands, double sc) {
+    std::vector<SlotBadgeCand> best;
+    if (cands.empty()) return best;
+    const double rowTol = 24.0 * sc;
+    bool hasBest = false;
+    double bestMeanY = 0.0;
+    for (const auto& seed : cands) {
+        std::vector<SlotBadgeCand> band;
+        for (const auto& c : cands) {
+            if (std::fabs(c.cy - seed.cy) <= rowTol) band.push_back(c);
+        }
+        if (band.size() < 3) continue;
+        std::vector<double> ws, hs;
+        for (const auto& c : band) { ws.push_back(c.w); hs.push_back(c.h); }
+        const double mw = medianOf(ws), mh = medianOf(hs);
+        std::vector<SlotBadgeCand> sameSize;
+        for (const auto& c : band) {
+            if (std::fabs(c.w - mw) <= 0.22 * mw && std::fabs(c.h - mh) <= 0.22 * mh) {
+                sameSize.push_back(c);
+            }
+        }
+        band.swap(sameSize);
+        if (band.size() < 3) continue;
+        std::sort(band.begin(), band.end(), [](const SlotBadgeCand& a, const SlotBadgeCand& b) {
+            return a.cx < b.cx;
+        });
+        std::vector<SlotBadgeCand> ded;
+        for (const auto& c : band) {
+            if (!ded.empty() && std::fabs(c.cx - ded.back().cx) < 0.5 * std::min(c.w, ded.back().w)) {
+                if (c.area > ded.back().area) ded.back() = c;
+            } else {
+                ded.push_back(c);
+            }
+        }
+        band.swap(ded);
+        if (band.size() < 3) continue;
+        std::vector<double> gaps;
+        for (size_t i = 0; i + 1 < band.size(); ++i) gaps.push_back(band[i + 1].cx - band[i].cx);
+        const double medGap = medianOf(gaps);
+        if (medGap <= 0) continue;
+        std::vector<std::vector<SlotBadgeCand>> chains;
+        std::vector<SlotBadgeCand> cur{band[0]};
+        for (size_t i = 0; i < gaps.size(); ++i) {
+            if (gaps[i] > 2.2 * medGap) {
+                chains.push_back(cur);
+                cur.clear();
+            }
+            cur.push_back(band[i + 1]);
+        }
+        chains.push_back(cur);
+        std::vector<SlotBadgeCand> chain;
+        for (const auto& ch : chains) {
+            if (ch.size() > chain.size()) chain = ch;
+        }
+        if (chain.size() < 3) continue;
+        double meanY = 0.0;
+        for (const auto& c : chain) meanY += c.cy;
+        meanY /= double(chain.size());
+        if (!hasBest || chain.size() > best.size() ||
+            (chain.size() == best.size() && meanY < bestMeanY)) {
+            best = chain;
+            bestMeanY = meanY;
+            hasBest = true;
+        }
+    }
+    std::sort(best.begin(), best.end(), [](const SlotBadgeCand& a, const SlotBadgeCand& b) {
+        return a.cx < b.cx;
+    });
+    return best;
+}
+
+// 定位顶部槽位圆徽章行的最下缘（无徽章行返回 false）。
+// 防止面板切分把状态条/心数计时 UI 误并进上画面。
+static bool statusBadgeBottom(const cv::Mat& img, int& outBottom) {
+    outBottom = -1;
+    double sc = 1.0;
+    std::vector<SlotBadgeCand> cands = slotBadgeCandidates(img, sc);
+    std::vector<SlotBadgeCand> row = pickBadgeRow(cands, sc);
+    if (row.size() < 3) return false;
     int mx = -1;
-    for (const auto& t : best) mx = std::max(mx, t.bot);
+    for (const auto& c : row) mx = std::max(mx, c.y0 + c.h);
     outBottom = mx;
     return true;
 }
@@ -1685,97 +1783,36 @@ static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
 
 // ---------------- 6. status slots ----------------
 
-static Slots readStatusSlots(const cv::Mat& img, int a0) {
+static Slots readStatusSlots(const cv::Mat& img, int a0 = 0) {
+    (void)a0;
     Slots res;
-    // 槽位尺寸阈值按画面宽度归一（基准 1279），避免高/低分辨率截图字形超出固定像素上下限而整体漏识
-    const double sc = std::max(0.35, std::min(8.0, img.cols / 1279.0));
-    int y0 = std::max(0, a0 - int(220 * sc));
-    int y1 = std::min(img.rows, a0 + int(110 * sc)); // 槽位行可能紧贴面板 A，甚至被算进画面上沿，上下留足余量
-    if (y1 <= y0) { res.info = "no-window"; return res; }
-    cv::Mat reg = img(cv::Rect(0, y0, img.cols, y1 - y0));
+    double sc = 1.0;
+    std::vector<SlotBadgeCand> cands = slotBadgeCandidates(img, sc);
+    std::vector<SlotBadgeCand> row = pickBadgeRow(cands, sc);
+    if (row.size() >= 3) {
+        int ck = 0;
+        double meanY = 0.0;
+        for (const auto& c : row) {
+            if (c.kind == 'G') ++ck;
+            meanY += c.cy;
+        }
+        meanY /= double(row.size());
+        res.valid = true;
+        res.total = int(row.size());
+        res.check = ck;
+        res.question = res.total - ck;
+        res.info = "circle-row g=" + std::to_string(res.check) + " q=" + std::to_string(res.question)
+                 + " y=" + std::to_string(int(std::lround(meanY)));
+        return res;
+    }
+
+    // 2) 回退：白色字形（旧版纯灰/白徽章 UI 没有圆形徽章时）
+    std::string dbg = "badge-row=none";
+    const int H = img.rows, W = img.cols;
+    const int top = std::min(H, std::max(60, int(std::lround(H * 0.50))));
+    cv::Mat reg = img(cv::Rect(0, 0, W, std::min(H, top)));
     const int Hr = reg.rows, Wr = reg.cols;
-    if (Hr < 20 || Wr < 20) { res.info = "small"; return res; }
-
-    // 1) 徽章识别：绿色圆徽章 = 已找到 ✓，同一行的灰色圆徽章 = 待找 ?。
-    //    直接按颜色/几何找徽章，不依赖白色字形亮度阈值，画面偏暗或色温偏差时仍稳定。
-    cv::Mat gm = cv::Mat::zeros(Hr, Wr, CV_8UC1);
-    cv::Mat grm = cv::Mat::zeros(Hr, Wr, CV_8UC1);
-    for (int y = 0; y < Hr; ++y) {
-        const cv::Vec3b* row = reg.ptr<cv::Vec3b>(y);
-        uchar* gp = gm.ptr<uchar>(y);
-        uchar* pp = grm.ptr<uchar>(y);
-        for (int x = 0; x < Wr; ++x) {
-            int b = row[x][0], g = row[x][1], r = row[x][2];
-            int mx = std::max({b, g, r}), mn = std::min({b, g, r});
-            if (g - std::max(r, b) > 30 && g > 80) gp[x] = 255;
-            if (mx < 235 && mx > 90 && (mx - mn) < 25) pp[x] = 255;
-        }
-    }
-    cv::Mat lab, stats, cents;
-    // 清掉窗口外圈像素：避免边缘 1px 竖直压缩/截图边框把灰色 ? 徽章连成细长连通域而漏数
-    for (int y = 0; y < Hr; ++y) {
-        uchar* p = grm.ptr<uchar>(y);
-        if (y < 2 || y >= Hr - 2) { std::memset(p, 0, Wr); continue; }
-        p[0] = p[1] = 0;
-        if (Wr >= 2) { p[Wr - 2] = p[Wr - 1] = 0; }
-    }
-    int n = cv::connectedComponentsWithStats(gm, lab, stats, cents, 8, CV_32S);
-    const double gdmin = 45 * sc, gdmax = 100 * sc;
-    const double gamin = 1200 * sc * sc, gamax = 6500 * sc * sc;
-    struct Badge { double cx, cy; };
-    std::vector<Badge> greens;
-    for (int i = 1; i < n; ++i) {
-        int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
-        int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
-        int area = stats.at<int>(i, cv::CC_STAT_AREA);
-        if (!(bw >= gdmin && bw <= gdmax && bh >= gdmin && bh <= gdmax)) continue;
-        if (!(area >= gamin && area <= gamax)) continue;
-        double ratio = double(bw) / double(bh);
-        if (ratio < 0.75 || ratio > 1.33) continue;
-        greens.push_back({cents.at<double>(i, 0), cents.at<double>(i, 1)});
-    }
-    int ng = int(greens.size());
-    int gRow = 0;
-    if (ng >= 3) {
-        std::vector<int> bestBand;
-        for (int i = 0; i < ng; ++i) {
-            std::vector<int> band;
-            for (int j = 0; j < ng; ++j) {
-                if (std::abs(greens[j].cy - greens[i].cy) <= 25 * sc) band.push_back(j);
-            }
-            if (band.size() > bestBand.size()) bestBand = band;
-        }
-        gRow = int(bestBand.size());
-        if (bestBand.size() >= 3) {
-            double rowCy = 0.0;
-            for (int idx : bestBand) rowCy += greens[idx].cy;
-            rowCy /= double(bestBand.size());
-            cv::Mat glab, gstats, gcents;
-            int n2 = cv::connectedComponentsWithStats(grm, glab, gstats, gcents, 8, CV_32S);
-            int q = 0;
-            for (int j = 1; j < n2; ++j) {
-                int bw = gstats.at<int>(j, cv::CC_STAT_WIDTH);
-                int bh = gstats.at<int>(j, cv::CC_STAT_HEIGHT);
-                int area = gstats.at<int>(j, cv::CC_STAT_AREA);
-                double ccy = gcents.at<double>(j, 1);
-                if (std::abs(ccy - rowCy) > 25 * sc) continue;
-                if (!(bw >= 50 * sc && bw <= 100 * sc && bh >= 50 * sc && bh <= 100 * sc)) continue;
-                if (!(area >= 1500 * sc * sc && area <= 6000 * sc * sc)) continue;
-                double ratio = double(bw) / double(bh);
-                if (ratio < 0.7 || ratio > 1.43) continue;
-                ++q;
-            }
-            res.valid = true;
-            res.check = int(bestBand.size());
-            res.question = q;
-            res.total = res.check + q;
-            res.info = "badge g=" + std::to_string(res.check) + " q=" + std::to_string(q);
-            return res;
-        }
-    }
-
-    // 2) 回退：白色字形（旧版纯灰/白徽章 UI 没有绿色徽章）
-    std::string dbg = "badge ng=" + std::to_string(ng) + " row=" + std::to_string(gRow);
+    if (Hr < 20 || Wr < 20) { res.info = dbg; return res; }
     const double amin = 55.0 * sc * sc, amax = 900.0 * sc * sc;
     const double dmin = 7.0 * sc, dmax = 60.0 * sc;
     const int pad = int(std::lround(9 * sc));
@@ -1784,10 +1821,10 @@ static Slots readStatusSlots(const cv::Mat& img, int a0) {
 
     cv::Mat wm = cv::Mat::zeros(Hr, Wr, CV_8UC1);
     for (int y = 0; y < Hr; ++y) {
-        const cv::Vec3b* row = reg.ptr<cv::Vec3b>(y);
+        const cv::Vec3b* rowp = reg.ptr<cv::Vec3b>(y);
         uchar* wr = wm.ptr<uchar>(y);
         for (int x = 0; x < Wr; ++x) {
-            int mn = std::min({int(row[x][0]), int(row[x][1]), int(row[x][2])});
+            int mn = std::min({int(rowp[x][0]), int(rowp[x][1]), int(rowp[x][2])});
             if (mn > 195) wr[x] = 255;
         }
     }
@@ -1810,10 +1847,10 @@ static Slots readStatusSlots(const cv::Mat& img, int a0) {
         double sum[3] = {0, 0, 0};
         long long cnt = 0;
         for (int yy = y0e; yy < y1e; ++yy) {
-            const cv::Vec3b* row = reg.ptr<cv::Vec3b>(yy);
+            const cv::Vec3b* rowp = reg.ptr<cv::Vec3b>(yy);
             for (int xx = x0e; xx < x1e; ++xx) {
                 if (xx >= bx && xx < bx + bw && yy >= by && yy < by + bh) continue;
-                for (int c = 0; c < 3; ++c) sum[c] += row[xx][c];
+                for (int c = 0; c < 3; ++c) sum[c] += rowp[xx][c];
                 ++cnt;
             }
         }
