@@ -131,7 +131,7 @@ struct PanelSplit {
 };
 
 struct SlotBadgeCand {
-    char kind;             // 'G' = 绿色已找到圆，'Q' = 灰色待找圆
+    char kind;             // 'G' = 绿色已找到圆，'Q' = 灰色待找圆，'P' = 浅底描边待找圆
     double cx, cy;
     int x0, y0, w, h, area;
     double fill;
@@ -139,7 +139,7 @@ struct SlotBadgeCand {
 
 
 // 在截图上半区独立搜索所有圆形槽位徽章候选（不再依赖面板起点/固定搜索窗口）。
-// 绿圆 = 已找到 ✓，灰圆 = 待找 ?；按实心圆形几何特征筛选。
+// 绿圆 = 已找到 ✓，灰圆/浅底描边圆 = 待找 ?；按圆形连通域几何特征筛选。
 static std::vector<SlotBadgeCand> slotBadgeCandidates(const cv::Mat& img, double& sc) {
     std::vector<SlotBadgeCand> out;
     const int H = img.rows, W = img.cols;
@@ -148,15 +148,19 @@ static std::vector<SlotBadgeCand> slotBadgeCandidates(const cv::Mat& img, double
     const int top = std::min(H, std::max(60, int(std::lround(H * 0.50))));
     cv::Mat gm = cv::Mat::zeros(top, W, CV_8UC1);
     cv::Mat qm = cv::Mat::zeros(top, W, CV_8UC1);
+    cv::Mat pm = cv::Mat::zeros(top, W, CV_8UC1);
     for (int y = 0; y < top; ++y) {
         const cv::Vec3b* row = img.ptr<cv::Vec3b>(y);
         uchar* gp = gm.ptr<uchar>(y);
         uchar* qp = qm.ptr<uchar>(y);
+        uchar* pp = pm.ptr<uchar>(y);
         for (int x = 0; x < W; ++x) {
             const int b = row[x][0], g = row[x][1], r = row[x][2];
             const int mx = std::max({b, g, r}), mn = std::min({b, g, r});
             if (g - std::max(r, b) > 30 && g > 80) gp[x] = 255;
             if (mx < 235 && mx > 90 && (mx - mn) < 25) qp[x] = 255;
+            // 浅底蓝灰描边圆徽章：填充接近白色、带轻微冷色，内部 ? 字形把实心块挖空。
+            if (mn > 200 && (mx - mn) < 60) pp[x] = 255;
         }
     }
     // 清掉外圈 2px：截图/窗口的 1px 竖直边框会把贴边徽章连通成细长条而漏数
@@ -170,6 +174,7 @@ static std::vector<SlotBadgeCand> slotBadgeCandidates(const cv::Mat& img, double
     };
     clearBorder(gm);
     clearBorder(qm);
+    clearBorder(pm);
     const double minD = 44.0 * sc, maxD = 105.0 * sc;
     for (int which = 0; which < 2; ++which) {
         const char kind = which == 0 ? 'G' : 'Q';
@@ -190,6 +195,39 @@ static std::vector<SlotBadgeCand> slotBadgeCandidates(const cv::Mat& img, double
             out.push_back({kind, cents.at<double>(i, 0), cents.at<double>(i, 1),
                            x, y, w, h, area, fill});
         }
+    }
+
+    // 浅底描边徽章：闭运算补平 ? 孔洞后取填充块；bbox 向外补描边厚度，使直径与实心圆一致。
+    int ks = std::max(3, int(std::lround(5.0 * sc)) | 1);
+    cv::Mat closed;
+    cv::morphologyEx(pm, closed, cv::MORPH_CLOSE,
+                     cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(ks, ks)));
+    const double minDp = 34.0 * sc, maxDp = 90.0 * sc;
+    const int pad = std::max(2, int(std::lround(3.5 * sc)));
+    cv::Mat lab, stats, cents;
+    int n = cv::connectedComponentsWithStats(closed, lab, stats, cents, 8, CV_32S);
+    for (int i = 1; i < n; ++i) {
+        int x = stats.at<int>(i, cv::CC_STAT_LEFT);
+        int y = stats.at<int>(i, cv::CC_STAT_TOP);
+        int w = stats.at<int>(i, cv::CC_STAT_WIDTH);
+        int h = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+        int area = stats.at<int>(i, cv::CC_STAT_AREA);
+        if (!(w >= minDp && w <= maxDp && h >= minDp && h <= maxDp)) continue;
+        double ratio = double(w) / double(std::max(1, h));
+        if (ratio < 0.72 || ratio > 1.39) continue;
+        double fill = double(area) / double(std::max(1, w * h));
+        if (fill < 0.45 || fill > 0.85) continue;
+        double cx = cents.at<double>(i, 0), cy = cents.at<double>(i, 1);
+        bool dup = false;
+        for (const auto& c : out) {
+            if (std::fabs(cx - c.cx) < 0.4 * std::max(w, c.w) &&
+                std::fabs(cy - c.cy) < 0.4 * std::max(h, c.h)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        out.push_back({'P', cx, cy, x - pad, y - pad, w + 2 * pad, h + 2 * pad, area, fill});
     }
     return out;
 }

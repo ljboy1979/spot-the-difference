@@ -103,10 +103,28 @@ def main():
             if errs:
                 failures.append((name, errs))
                 print("       -> " + "; ".join(errs))
+        # 浅底蓝灰描边 ? 徽章场景：槽位必须独立数出 10 个，且新差异也必须收敛为 10（含超额裁剪）
+        kitchen = IOS_DIR / "tools" / "fixtures" / "kitchen_lv3.jpg"
+        r = sd.detect(str(kitchen))
+        slots = r["slots"]
+        new = [s for s in r["spots"] if not s["existing"]]
+        errs = []
+        if (slots["total"], slots["check"], slots["question"]) != (10, 0, 10):
+            errs.append(f"slots={slots}")
+        if len(new) != 10 or len(r["spots"]) != 10:
+            errs.append(f"spots={len(r['spots'])} new={len(new)}")
+        status = "PASS" if not errs else "FAIL"
+        print(f"[{status}] kitchen_lv3: n={len(r['spots'])} ex={len(r['spots']) - len(new)} new={len(new)} "
+              f"slots=({slots['total']},{slots['check']},{slots['question']}) "
+              f"trim={r.get('trimmed', 0)} ms={r.get('ms', 0):.0f}")
+        if errs:
+            failures.append(("kitchen_lv3", errs))
+            print("       -> " + "; ".join(errs))
+    total = len(cases) + 1  # 含 kitchen_lv3
     if failures:
-        print(f"\n回归失败 {len(failures)}/{len(cases)}")
+        print(f"\n回归失败 {len(failures)}/{total}")
         return 1
-    print(f"\n回归全部通过 {len(cases)}/{len(cases)}")
+    print(f"\n回归全部通过 {total}/{total}")
     return 0
 
 
