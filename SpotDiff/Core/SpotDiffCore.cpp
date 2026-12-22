@@ -131,114 +131,115 @@ struct PanelSplit {
 };
 
 struct SlotBadgeCand {
-    char kind;             // 'G' = 绿色已找到圆，'Q' = 灰色待找圆，'P' = 浅底描边待找圆
+    char kind;             // 'G' = 已找到（灰度内部亮度带），'Q' = 待找
     double cx, cy;
     int x0, y0, w, h, area;
     double fill;
 };
 
-
 // 在截图上半区独立搜索所有圆形槽位徽章候选（不再依赖面板起点/固定搜索窗口）。
-// 绿圆 = 已找到 ✓，灰圆/浅底描边圆 = 待找 ?；按圆形连通域几何特征筛选。
+// 统一灰度识别：固定宽度后转灰度，Canny 提取圆形外轮廓，按尺寸/长宽比/圆度聚类；
+// 不再按绿/灰/浅底颜色分三套掩膜。✓/待找只用灰度内部均值区分（不读彩色通道）。
 static std::vector<SlotBadgeCand> slotBadgeCandidates(const cv::Mat& img, double& sc) {
     std::vector<SlotBadgeCand> out;
     const int H = img.rows, W = img.cols;
     sc = std::max(0.35, std::min(8.0, double(W) / 1279.0));
     if (H < 60 || W < 60) return out;
     const int top = std::min(H, std::max(60, int(std::lround(H * 0.50))));
-    cv::Mat gm = cv::Mat::zeros(top, W, CV_8UC1);
-    cv::Mat qm = cv::Mat::zeros(top, W, CV_8UC1);
-    cv::Mat pm = cv::Mat::zeros(top, W, CV_8UC1);
-    for (int y = 0; y < top; ++y) {
-        const cv::Vec3b* row = img.ptr<cv::Vec3b>(y);
-        uchar* gp = gm.ptr<uchar>(y);
-        uchar* qp = qm.ptr<uchar>(y);
-        uchar* pp = pm.ptr<uchar>(y);
-        for (int x = 0; x < W; ++x) {
-            const int b = row[x][0], g = row[x][1], r = row[x][2];
-            const int mx = std::max({b, g, r}), mn = std::min({b, g, r});
-            if (g - std::max(r, b) > 30 && g > 80) gp[x] = 255;
-            if (mx < 235 && mx > 90 && (mx - mn) < 25) qp[x] = 255;
-            // 浅底蓝灰描边圆徽章：填充接近白色、带轻微冷色，内部 ? 字形把实心块挖空。
-            if (mn > 200 && (mx - mn) < 60) pp[x] = 255;
-        }
+    const int normW = 1279;
+    const int normH = std::max(1, int(std::lround(double(top) * normW / double(W))));
+    cv::Mat roi = img.rowRange(0, top);
+    cv::Mat roiNorm;
+    if (W != normW || top != normH) {
+        int interp = (W > normW) ? cv::INTER_AREA : cv::INTER_CUBIC;
+        cv::resize(roi, roiNorm, cv::Size(normW, normH), 0, 0, interp);
+    } else {
+        roiNorm = roi;
     }
-    // 清掉外圈 2px：截图/窗口的 1px 竖直边框会把贴边徽章连通成细长条而漏数
-    auto clearBorder = [&](cv::Mat& m) {
-        for (int y = 0; y < m.rows; ++y) {
-            uchar* p = m.ptr<uchar>(y);
-            if (y < 2 || y >= m.rows - 2) { std::memset(p, 0, m.cols); continue; }
-            p[0] = p[1] = 0;
-            if (m.cols >= 2) { p[m.cols - 2] = p[m.cols - 1] = 0; }
-        }
-    };
-    clearBorder(gm);
-    clearBorder(qm);
-    clearBorder(pm);
-    const double minD = 44.0 * sc, maxD = 105.0 * sc;
-    for (int which = 0; which < 2; ++which) {
-        const char kind = which == 0 ? 'G' : 'Q';
-        const cv::Mat& mask = which == 0 ? gm : qm;
-        cv::Mat lab, stats, cents;
-        int n = cv::connectedComponentsWithStats(mask, lab, stats, cents, 8, CV_32S);
-        for (int i = 1; i < n; ++i) {
-            int x = stats.at<int>(i, cv::CC_STAT_LEFT);
-            int y = stats.at<int>(i, cv::CC_STAT_TOP);
-            int w = stats.at<int>(i, cv::CC_STAT_WIDTH);
-            int h = stats.at<int>(i, cv::CC_STAT_HEIGHT);
-            int area = stats.at<int>(i, cv::CC_STAT_AREA);
-            if (!(w >= minD && w <= maxD && h >= minD && h <= maxD)) continue;
-            double ratio = double(w) / double(std::max(1, h));
-            if (ratio < 0.72 || ratio > 1.39) continue;
-            double fill = double(area) / double(std::max(1, w * h));
-            if (fill < 0.55 || fill > 0.86) continue;
-            out.push_back({kind, cents.at<double>(i, 0), cents.at<double>(i, 1),
-                           x, y, w, h, area, fill});
-        }
-    }
+    cv::Mat gray;
+    if (roiNorm.channels() == 3) cv::cvtColor(roiNorm, gray, cv::COLOR_BGR2GRAY);
+    else if (roiNorm.channels() == 4) cv::cvtColor(roiNorm, gray, cv::COLOR_BGRA2GRAY);
+    else gray = roiNorm;
+    cv::Mat blur, edges;
+    cv::GaussianBlur(gray, blur, cv::Size(3, 3), 0);
+    cv::Canny(blur, edges, 50, 150);
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(edges, contours, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
 
-    // 浅底描边徽章：闭运算补平 ? 孔洞后取填充块；bbox 向外补描边厚度，使直径与实心圆一致。
-    int ks = std::max(3, int(std::lround(5.0 * sc)) | 1);
-    cv::Mat closed;
-    cv::morphologyEx(pm, closed, cv::MORPH_CLOSE,
-                     cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(ks, ks)));
-    const double minDp = 34.0 * sc, maxDp = 90.0 * sc;
-    const int pad = std::max(2, int(std::lround(3.5 * sc)));
-    cv::Mat lab, stats, cents;
-    int n = cv::connectedComponentsWithStats(closed, lab, stats, cents, 8, CV_32S);
-    for (int i = 1; i < n; ++i) {
-        int x = stats.at<int>(i, cv::CC_STAT_LEFT);
-        int y = stats.at<int>(i, cv::CC_STAT_TOP);
-        int w = stats.at<int>(i, cv::CC_STAT_WIDTH);
-        int h = stats.at<int>(i, cv::CC_STAT_HEIGHT);
-        int area = stats.at<int>(i, cv::CC_STAT_AREA);
-        if (!(w >= minDp && w <= maxDp && h >= minDp && h <= maxDp)) continue;
-        double ratio = double(w) / double(std::max(1, h));
-        if (ratio < 0.72 || ratio > 1.39) continue;
-        double fill = double(area) / double(std::max(1, w * h));
-        if (fill < 0.45 || fill > 0.85) continue;
-        double cx = cents.at<double>(i, 0), cy = cents.at<double>(i, 1);
+    struct RawC { int x, y, w, h, area; };
+    std::vector<RawC> raw;
+    const double kPi = 3.14159265358979323846;
+    for (const auto& cnt : contours) {
+        cv::Rect r = cv::boundingRect(cnt);
+        if (!(r.width >= 34 && r.width <= 88 && r.height >= 34 && r.height <= 88)) continue;
+        double ratio = double(r.width) / double(std::max(1, r.height));
+        if (ratio < 0.78 || ratio > 1.28) continue;
+        double area = cv::contourArea(cnt);
+        double per = cv::arcLength(cnt, true);
+        double circ = 4.0 * kPi * area / std::max(1.0, per * per);
+        if (circ < 0.6) continue;
+        raw.push_back({r.x, r.y, r.width, r.height, int(std::lround(area))});
+    }
+    std::sort(raw.begin(), raw.end(), [](const RawC& a, const RawC& b) {
+        if (a.w * a.h != b.w * b.h) return a.w * a.h > b.w * b.h;
+        if (a.area != b.area) return a.area > b.area;
+        if (a.y != b.y) return a.y < b.y;
+        return a.x < b.x;
+    });
+    struct ClusterC { int x, y, w, h, area; double cx, cy; char kind; };
+    std::vector<ClusterC> clusters;
+    for (const auto& c : raw) {
+        double cx = c.x + c.w / 2.0, cy = c.y + c.h / 2.0;
         bool dup = false;
-        for (const auto& c : out) {
-            if (std::fabs(cx - c.cx) < 0.4 * std::max(w, c.w) &&
-                std::fabs(cy - c.cy) < 0.4 * std::max(h, c.h)) {
-                dup = true;
-                break;
-            }
+        for (const auto& o : clusters) {
+            double rad = 0.55 * std::max(c.w, o.w);
+            double dx = cx - o.cx, dy = cy - o.cy;
+            if (dx * dx + dy * dy < rad * rad) { dup = true; break; }
         }
         if (dup) continue;
-        out.push_back({'P', cx, cy, x - pad, y - pad, w + 2 * pad, h + 2 * pad, area, fill});
+        double rr = 0.5 * std::min(c.w, c.h);
+        int x0 = std::max(0, int(std::floor(cx - rr)));
+        int x1 = std::min(normW, int(std::ceil(cx + rr)) + 1);
+        int y0 = std::max(0, int(std::floor(cy - rr)));
+        int y1 = std::min(normH, int(std::ceil(cy + rr)) + 1);
+        char kind = 'Q';
+        if (x1 > x0 && y1 > y0) {
+            double sum = 0.0, lim = (0.8 * rr) * (0.8 * rr);
+            long long cntN = 0;
+            for (int yy = y0; yy < y1; ++yy) {
+                const uchar* gp = gray.ptr<uchar>(yy);
+                for (int xx = x0; xx < x1; ++xx) {
+                    double dx = double(xx) - cx, dy = double(yy) - cy;
+                    if (dx * dx + dy * dy <= lim) { sum += gp[xx]; ++cntN; }
+                }
+            }
+            if (cntN > 0) {
+                double gm = sum / double(cntN);
+                if (gm >= 186.0 && gm <= 206.0) kind = 'G';
+            }
+        }
+        clusters.push_back({c.x, c.y, c.w, c.h, c.area, cx, cy, kind});
+    }
+    const double sx = double(W) / double(normW), sy = double(top) / double(normH);
+    for (const auto& c : clusters) {
+        int x0 = int(std::lround(c.x * sx));
+        int y0 = int(std::lround(c.y * sy));
+        int w = std::max(1, int(std::lround(c.w * sx)));
+        int h = std::max(1, int(std::lround(c.h * sy)));
+        int area = std::max(1, int(std::lround(c.area * sx * sy)));
+        double fill = double(c.area) / double(std::max(1, c.w * c.h));
+        out.push_back({c.kind, c.cx * sx, c.cy * sy, x0, y0, w, h, area, fill});
     }
     return out;
 }
 
-// 从候选圆中挑出“同一横排”的一行（数量最多 + 间距规整 + 位置更靠上）
+// 从候选圆中挑出“同一横排”的一行（间距变异系数<=0.18，数量多、间距规整、位置更靠上优先）
 static std::vector<SlotBadgeCand> pickBadgeRow(const std::vector<SlotBadgeCand>& cands, double sc) {
     std::vector<SlotBadgeCand> best;
     if (cands.empty()) return best;
     const double rowTol = 24.0 * sc;
     bool hasBest = false;
-    double bestMeanY = 0.0;
+    double bestMeanY = 0.0, bestGcv = 0.0;
     for (const auto& seed : cands) {
         std::vector<SlotBadgeCand> band;
         for (const auto& c : cands) {
@@ -283,19 +284,33 @@ static std::vector<SlotBadgeCand> pickBadgeRow(const std::vector<SlotBadgeCand>&
             cur.push_back(band[i + 1]);
         }
         chains.push_back(cur);
-        std::vector<SlotBadgeCand> chain;
         for (const auto& ch : chains) {
-            if (ch.size() > chain.size()) chain = ch;
-        }
-        if (chain.size() < 3) continue;
-        double meanY = 0.0;
-        for (const auto& c : chain) meanY += c.cy;
-        meanY /= double(chain.size());
-        if (!hasBest || chain.size() > best.size() ||
-            (chain.size() == best.size() && meanY < bestMeanY)) {
-            best = chain;
-            bestMeanY = meanY;
-            hasBest = true;
+            if (ch.size() < 3) continue;
+            std::vector<double> cg;
+            double meanGap = 0.0;
+            for (size_t i = 0; i + 1 < ch.size(); ++i) {
+                double g = ch[i + 1].cx - ch[i].cx;
+                cg.push_back(g);
+                meanGap += g;
+            }
+            meanGap /= double(cg.size());
+            if (meanGap <= 0) continue;
+            double var = 0.0;
+            for (double g : cg) { double d = g - meanGap; var += d * d; }
+            double gcv = std::sqrt(var / double(cg.size())) / std::max(1e-6, meanGap);
+            if (gcv > 0.18) continue;
+            double meanY = 0.0;
+            for (const auto& c : ch) meanY += c.cy;
+            meanY /= double(ch.size());
+            bool better = !hasBest || ch.size() > best.size() ||
+                          (ch.size() == best.size() &&
+                           (gcv < bestGcv || (gcv == bestGcv && meanY < bestMeanY)));
+            if (better) {
+                best = ch;
+                bestMeanY = meanY;
+                bestGcv = gcv;
+                hasBest = true;
+            }
         }
     }
     std::sort(best.begin(), best.end(), [](const SlotBadgeCand& a, const SlotBadgeCand& b) {
@@ -1997,13 +2012,16 @@ static Slots readStatusSlots(const cv::Mat& img, int a0 = 0) {
     const double maxGapY = 18 * sc;
     const double rowTol = 25 * sc;
 
+    cv::Mat grayReg;
+    if (reg.channels() == 3) cv::cvtColor(reg, grayReg, cv::COLOR_BGR2GRAY);
+    else if (reg.channels() == 4) cv::cvtColor(reg, grayReg, cv::COLOR_BGRA2GRAY);
+    else grayReg = reg;
     cv::Mat wm = cv::Mat::zeros(Hr, Wr, CV_8UC1);
     for (int y = 0; y < Hr; ++y) {
-        const cv::Vec3b* rowp = reg.ptr<cv::Vec3b>(y);
+        const uchar* rowp = grayReg.ptr<uchar>(y);
         uchar* wr = wm.ptr<uchar>(y);
         for (int x = 0; x < Wr; ++x) {
-            int mn = std::min({int(rowp[x][0]), int(rowp[x][1]), int(rowp[x][2])});
-            if (mn > 195) wr[x] = 255;
+            if (rowp[x] > 215) wr[x] = 255;
         }
     }
     cv::Mat lab2, stats2, cents2;
@@ -2022,19 +2040,18 @@ static Slots readStatusSlots(const cv::Mat& img, int a0 = 0) {
         if (!(area >= amin && area <= amax && bw >= dmin && bw <= dmax && bh >= dmin && bh <= dmax)) continue;
         int x0e = std::max(0, bx - pad), x1e = std::min(Wr, bx + bw + pad);
         int y0e = std::max(0, by - pad), y1e = std::min(Hr, by + bh + pad);
-        double sum[3] = {0, 0, 0};
+        double sum = 0.0;
         long long cnt = 0;
         for (int yy = y0e; yy < y1e; ++yy) {
-            const cv::Vec3b* rowp = reg.ptr<cv::Vec3b>(yy);
+            const uchar* rowp = grayReg.ptr<uchar>(yy);
             for (int xx = x0e; xx < x1e; ++xx) {
                 if (xx >= bx && xx < bx + bw && yy >= by && yy < by + bh) continue;
-                for (int c = 0; c < 3; ++c) sum[c] += rowp[xx][c];
+                sum += rowp[xx];
                 ++cnt;
             }
         }
         if (cnt == 0) continue;
-        double meanB = sum[0] / cnt, meanG = sum[1] / cnt, meanR = sum[2] / cnt;
-        double e = meanG - std::max(meanB, meanR);
+        double e = sum / double(cnt);
         comps.push_back({bx, by, bx + bw, by + bh, e});
     }
     if (comps.empty()) { res.info = dbg + " glyph=0"; return res; }
@@ -2080,7 +2097,7 @@ static Slots readStatusSlots(const cv::Mat& img, int a0 = 0) {
     }
     int ck = 0;
     for (size_t idx : best) {
-        if (slots[idx].e >= 20.0) ++ck;
+        if (slots[idx].e >= 186.0 && slots[idx].e <= 206.0) ++ck;
     }
     res.valid = true;
     res.total = static_cast<int>(best.size());
