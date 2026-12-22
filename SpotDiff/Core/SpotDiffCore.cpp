@@ -129,6 +129,58 @@ struct PanelSplit {
     PanelRect a, b;
 };
 
+// 定位顶部状态条成排绿色圆徽章的最下缘（无徽章返回 false）。
+// 防止面板切分把状态条/心数计时 UI 误并进上画面，导致槽位窗口偏移读不到徽章。
+static bool statusBadgeBottom(const cv::Mat& img, int& outBottom) {
+    outBottom = -1;
+    const int H = img.rows, W = img.cols;
+    if (H < 60 || W < 60) return false;
+    const double sc = std::max(0.35, std::min(8.0, double(W) / 1279.0));
+    cv::Mat gm = cv::Mat::zeros(H, W, CV_8UC1);
+    for (int y = 0; y < H; ++y) {
+        const cv::Vec3b* row = img.ptr<cv::Vec3b>(y);
+        uchar* mr = gm.ptr<uchar>(y);
+        for (int x = 0; x < W; ++x) {
+            const int b = row[x][0], g = row[x][1], r = row[x][2];
+            const int mxrb = std::max(r, b);
+            if (g - mxrb > 30 && g > 80) mr[x] = 255;
+        }
+    }
+    cv::Mat labels, stats, cents;
+    int n = cv::connectedComponentsWithStats(gm, labels, stats, cents, 8);
+    struct BadgeComp { double cx, cy; int bot; };
+    std::vector<BadgeComp> comps;
+    const double gdmin = 45.0 * sc, gdmax = 100.0 * sc;
+    const double gamin = 1200.0 * sc * sc, gamax = 6500.0 * sc * sc;
+    for (int i = 1; i < n; ++i) {
+        int x = stats.at<int>(i, cv::CC_STAT_LEFT);
+        int y = stats.at<int>(i, cv::CC_STAT_TOP);
+        int w = stats.at<int>(i, cv::CC_STAT_WIDTH);
+        int h = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+        int area = stats.at<int>(i, cv::CC_STAT_AREA);
+        double cx = cents.at<double>(i, 0), cy = cents.at<double>(i, 1);
+        if (cy > H * 0.45) continue;
+        if (!(w >= gdmin && w <= gdmax && h >= gdmin && h <= gdmax)) continue;
+        if (!(area >= gamin && area <= gamax)) continue;
+        double ratio = double(w) / double(std::max(1, h));
+        if (!(ratio >= 0.75 && ratio <= 1.33)) continue;
+        comps.push_back({cx, cy, y + h});
+    }
+    std::vector<BadgeComp> best;
+    for (const auto& c : comps) {
+        std::vector<BadgeComp> band;
+        for (const auto& t : comps) {
+            if (std::fabs(t.cy - c.cy) <= 25.0 * sc) band.push_back(t);
+        }
+        if (band.size() > best.size()) best = band;
+    }
+    if (best.size() < 3) return false;
+    int mx = -1;
+    for (const auto& t : best) mx = std::max(mx, t.bot);
+    outBottom = mx;
+    return true;
+}
+
 static bool findPanels(const cv::Mat& img, PanelSplit& out, std::string& err) {
     const int H = img.rows, W = img.cols;
     std::vector<double> rowstd(H, 0.0);
@@ -201,17 +253,22 @@ static bool findPanels(const cv::Mat& img, PanelSplit& out, std::string& err) {
         return x.second > y.second;
     });
     std::sort(runs.begin(), runs.end());
+    int badgeBottom = -1;
+    bool hasBadge = statusBadgeBottom(img, badgeBottom);
     std::vector<std::pair<int, int>> panels;
-    for (const auto& pr : runs) {
-        int s0 = pr.first, e0 = pr.second, top = s0;
+    for (size_t pi = 0; pi < runs.size(); ++pi) {
+        int s0 = runs[pi].first, e0 = runs[pi].second, top = s0;
+        // 第一幅画面上方若已识别到成排状态徽章，向上回填不得越过徽章下缘（心数/计时/徽章不属于画面）
+        int limit = (pi == 0 && hasBadge && badgeBottom < s0) ? badgeBottom : -1;
         for (const auto& ar : attach) {
             if (mainSet.count(ar) || ar.second >= top) continue;
             // 上一面板已向下扩展到的片段属于上一面板，不能被下一面板的顶部回填抢走。
             if (!panels.empty() && ar.second <= panels.back().second) continue;
+            if (limit >= 0 && ar.second <= limit) continue;
             if (top - ar.second - 1 > 60) break;
             top = ar.first;
         }
-        while (top > 0 && rowstd[top - 1] > 20.0) --top;
+        while (top > 0 && rowstd[top - 1] > 20.0 && (limit < 0 || top - 1 > limit)) --top;
         int bot = e0;
         while (bot + 1 < H && rowstd[bot + 1] > 20.0) ++bot;
         panels.emplace_back(top, bot);
@@ -606,7 +663,8 @@ static const RingTables& ringTables() {
 static const double kRingDr[5] = {-3.0, -1.0, 0.0, 1.0, 3.0};
 
 // 原画绿圈像素特征：白芯（亮且偏白）/ 绿晕（高饱和亮绿）
-static void ringMasks(const cv::Mat& panel, cv::Mat& core, cv::Mat& glow) {
+// paleMode=true 时额外认浅底场景的半透明淡黄绿描边（仅严格模式明显漏圈时兜底启用）
+static void ringMasks(const cv::Mat& panel, cv::Mat& core, cv::Mat& glow, bool paleMode = false) {
     const int h = panel.rows, w = panel.cols;
     core = cv::Mat::zeros(h, w, CV_8UC1);
     glow = cv::Mat::zeros(h, w, CV_8UC1);
@@ -620,7 +678,7 @@ static void ringMasks(const cv::Mat& panel, cv::Mat& core, cv::Mat& glow) {
             const bool oldCore = (g >= P::RING_CORE_G && r >= P::RING_CORE_R &&
                                   b >= P::RING_CORE_B && (g - mn_rb) <= P::RING_CORE_CHROMA);
             // 浅底画面上的绿圈是半透明淡黄绿描边（白芯被背景染色）：亮且偏黄绿，不再要求近白/高蓝
-            const bool pale = (g >= 205 && r >= 150 && b >= 100 &&
+            const bool pale = paleMode && (g >= 205 && r >= 150 && b >= 100 &&
                                (g - std::max(r, b)) >= 8);
             if (oldCore || pale) cr[x] = 1;
             if (((g - std::max(r, b)) >= P::RING_GLOW_E && g >= P::RING_GLOW_G) || pale) {
@@ -676,12 +734,12 @@ static RingCover ringCover(const cv::Mat& core, const cv::Mat& glow,
 
 // 几何识别原画绿色描边圈：白芯圆环模板匹配 + 圆周白芯/绿晕覆盖率验证，
 // 与自然同色背景（亮绿天空/草叶/衣服）及纯白 App 标注圈区分。
-static std::vector<Ring> overlayRings(const cv::Mat& panel, double sc = P::RING_SCALE) {
+static std::vector<Ring> overlayRings(const cv::Mat& panel, double sc = P::RING_SCALE, bool paleMode = false) {
     std::vector<Ring> out;
     const int h = panel.rows, w = panel.cols;
     if (w < 16 || h < 16) return out;
     cv::Mat core, glow;
-    ringMasks(panel, core, glow);
+    ringMasks(panel, core, glow, paleMode);
     const double g = geomOf(w);
     int rLo = std::max(8, roundInt(32.0 * g * sc));
     int rHi = std::max(rLo + 1, roundInt(112.0 * g * sc));
@@ -810,11 +868,11 @@ static std::vector<Ring> mergeRingLists(const std::vector<Ring>& base,
 
 // 边界残缺环恢复：被面板边界裁切的绿圈模板匹配不完整，从剩余白芯/绿晕弧做连通域 + 最小二乘圆拟合 + 覆盖率验证。
 static std::vector<Ring> recoverBorderRings(const cv::Mat& panel, std::vector<Ring> rings,
-                                            int target, double g, bool onlyBorder = true) {
+                                            int target, double g, bool onlyBorder = true, bool paleMode = false) {
     const int H = panel.rows, W = panel.cols;
     if (H < 8 || W < 8 || int(rings.size()) >= target) return rings;
     cv::Mat core, glow;
-    ringMasks(panel, core, glow);
+    ringMasks(panel, core, glow, paleMode);
     const int edgeTol = roundInt(P::BORDER_FIT_TOL * g);
     const int band = roundInt(P::BORDER_BAND * g);
     const int minPx = std::max(8, roundInt(double(P::BORDER_MIN_PX) * g * g));
@@ -2276,6 +2334,15 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
                 ringsRecovered += int(rings.size() - before);
                 if (int(rings.size()) < target) {
                     rings = mergeRingLists(rings, overlayRings(panel, P::RING_SCALE_FALLBACK), geom);
+                }
+                // 严格白芯/高饱和绿晕掩膜在浅底场景会大片漏圈：仅当缺口很大且淡色兜底结果数量合理时切换淡色掩膜
+                if (int(rings.size()) < target && int(rings.size()) * 4 <= target * 3) {
+                    std::vector<Ring> paleRings = overlayRings(panel, P::RING_SCALE, true);
+                    const int cap = std::max(roundInt(target * 1.6), target + 6);
+                    if (int(paleRings.size()) >= int(rings.size()) + 3 && int(paleRings.size()) <= cap) {
+                        ringsRecovered += std::max(0, int(paleRings.size()) - int(rings.size()));
+                        rings = paleRings;
+                    }
                 }
             }
             if (rings.empty()) continue;
