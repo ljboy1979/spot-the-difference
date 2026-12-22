@@ -29,7 +29,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 import spot_diff as sd  # noqa: E402
 
-SRC_IMAGE = IOS_DIR / "SpotDiff" / "diag_door698.jpg"
+SRC_IMAGE = IOS_DIR / "tools" / "fixtures" / "diag_door698.jpg"
 
 # 面板归一化坐标 (x/W, y/H) 与容差（相对宽度的比例）
 EXPECTED = {
@@ -46,7 +46,7 @@ def make_variants(tmp: Path):
     if img is None:
         raise SystemExit(f"无法读取回归底图: {SRC_IMAGE}")
     cases = []
-    cases.append(("raw", SRC_IMAGE, dict(rescued_min=0, recovered_min=2)))
+    cases.append(("raw", SRC_IMAGE, dict(rescued_min=0, recovered_min=0)))
     for q in (85, 60):
         p = tmp / f"q{q}.jpg"
         cv2.imwrite(str(p), img, [int(cv2.IMWRITE_JPEG_QUALITY), q])

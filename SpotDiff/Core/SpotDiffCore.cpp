@@ -617,11 +617,13 @@ static void ringMasks(const cv::Mat& panel, cv::Mat& core, cv::Mat& glow) {
         for (int x = 0; x < w; ++x) {
             const int b = row[x][0], g = row[x][1], r = row[x][2];
             const int mn_rb = std::min(r, b);
-            if (g >= P::RING_CORE_G && r >= P::RING_CORE_R && b >= P::RING_CORE_B &&
-                (g - mn_rb) <= P::RING_CORE_CHROMA) {
-                cr[x] = 1;
-            }
-            if ((g - std::max(r, b)) >= P::RING_GLOW_E && g >= P::RING_GLOW_G) {
+            const bool oldCore = (g >= P::RING_CORE_G && r >= P::RING_CORE_R &&
+                                  b >= P::RING_CORE_B && (g - mn_rb) <= P::RING_CORE_CHROMA);
+            // 浅底画面上的绿圈是半透明淡黄绿描边（白芯被背景染色）：亮且偏黄绿，不再要求近白/高蓝
+            const bool pale = (g >= 205 && r >= 150 && b >= 100 &&
+                               (g - std::max(r, b)) >= 8);
+            if (oldCore || pale) cr[x] = 1;
+            if (((g - std::max(r, b)) >= P::RING_GLOW_E && g >= P::RING_GLOW_G) || pale) {
                 gr[x] = 1;
             }
         }
@@ -1652,6 +1654,13 @@ static Slots readStatusSlots(const cv::Mat& img, int a0) {
         }
     }
     cv::Mat lab, stats, cents;
+    // 清掉窗口外圈像素：避免边缘 1px 竖直压缩/截图边框把灰色 ? 徽章连成细长连通域而漏数
+    for (int y = 0; y < Hr; ++y) {
+        uchar* p = grm.ptr<uchar>(y);
+        if (y < 2 || y >= Hr - 2) { std::memset(p, 0, Wr); continue; }
+        p[0] = p[1] = 0;
+        if (Wr >= 2) { p[Wr - 2] = p[Wr - 1] = 0; }
+    }
     int n = cv::connectedComponentsWithStats(gm, lab, stats, cents, 8, CV_32S);
     const double gdmin = 45 * sc, gdmax = 100 * sc;
     const double gamin = 1200 * sc * sc, gamax = 6500 * sc * sc;
