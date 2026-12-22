@@ -50,7 +50,7 @@ struct SpotDiffApp: App {
             lines.append(String(format: "(%.1f,%.1f r=%.1f raw=%ld peak=%.1f parts=%ld small=%d ex=%d)",
                                 s.cx, s.cy, s.radius, s.rawPixels, s.peak, s.parts, s.small ? 1 : 0, s.existing ? 1 : 0))
         }
-        print("E2E \(label): total=\(r.totalCount) new=\(r.newCount) existing=\(r.existingCount) slotsValid=\(r.slotsValid) slots=(\(r.slotTotal),\(r.slotCheck),\(r.slotQuestion)) info=\(r.slotInfo) ms=\(Int(r.elapsedMs))")
+        print("E2E \(label): total=\(r.totalCount) new=\(r.newCount) existing=\(r.existingCount) slotsValid=\(r.slotsValid) slots=(\(r.slotTotal),\(r.slotCheck),\(r.slotQuestion)) ringsRec=\(r.ringsRecovered) rescued=\(r.rescuedCount) trimmed=\(r.trimmedCount) info=\(r.slotInfo) ms=\(Int(r.elapsedMs))")
         print("E2E \(label): spots \(lines.joined(separator: " | "))")
     }
 

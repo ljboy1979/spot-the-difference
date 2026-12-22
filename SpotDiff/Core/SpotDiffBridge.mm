@@ -39,6 +39,9 @@
 @property (nonatomic, readwrite) NSInteger slotTotal;
 @property (nonatomic, readwrite) NSInteger slotCheck;
 @property (nonatomic, readwrite) NSInteger slotQuestion;
+@property (nonatomic, readwrite) NSInteger ringsRecovered;
+@property (nonatomic, readwrite) NSInteger rescuedCount;
+@property (nonatomic, readwrite) NSInteger trimmedCount;
 @property (nonatomic, readwrite, copy) NSString *slotInfo;
 @property (nonatomic, readwrite) NSInteger panelAX0;
 @property (nonatomic, readwrite) NSInteger panelAY0;
@@ -137,6 +140,9 @@
     sr.slotTotal = r.slots.total;
     sr.slotCheck = r.slots.check;
     sr.slotQuestion = r.slots.question;
+    sr.ringsRecovered = r.ringsRecovered;
+    sr.rescuedCount = r.rescued;
+    sr.trimmedCount = r.trimmed;
     sr.slotInfo = [NSString stringWithUTF8String:r.slots.info.c_str()] ?: @"";
     sr.panelAX0 = r.panelA.x0;
     sr.panelAY0 = r.panelA.y0;
