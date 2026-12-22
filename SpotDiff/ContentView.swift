@@ -140,7 +140,7 @@ struct ContentView: View {
             if let r = result {
                 summaryView(r)
             } else {
-                Text("新差异用红圈标出；已有绿圈的差异不再重复标记。\n版本 \(appVersion)")
+                Text("版本 \(appVersion)")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -155,36 +155,18 @@ struct ContentView: View {
     }
 
     private func summaryView(_ r: SDResult) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline) {
-                // 有槽位时总数 = 游戏已找到的槽位数 + 本次新检出的差异数；否则用检测到的总差异数
-                let totalShown = r.slotsValid ? (r.slotCheck + r.newCount) : r.totalCount
-                Text("新检出 \(r.newCount) 处 / 共 \(totalShown) 处")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                Text(String(format: "%.0f ms", r.elapsedMs))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .monospacedDigit()
-            }
-
-            if r.slotsValid {
-                let mismatch = r.slotQuestion != r.newCount
-                Text("顶部槽位：? 待找 \(r.slotQuestion) · ✓ 已找到 \(r.slotCheck)（共 \(r.slotTotal)）"
-                     + (mismatch ? "  ⚠ 数量不一致" : ""))
-                    .font(.caption)
-                    .foregroundColor(mismatch ? .orange : .secondary)
-            } else {
-                Text("顶部状态条：未识别到槽位" + (r.slotInfo.isEmpty ? "" : "（\(r.slotInfo)）"))
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-
-            Text("版本 \(appVersion)")
-                .font(.caption2)
-                .foregroundColor(.secondary)
+        let summary: String
+        if r.slotsValid {
+            let gap = max(0, r.slotQuestion - r.newCount)
+            summary = "应找出\(r.slotTotal)（所有槽位），已找出\(r.slotCheck)（绿圈），新找出\(r.newCount)（红圈），缺口\(gap)  版本 \(appVersion)"
+        } else {
+            summary = "应找出未识别（所有槽位），已找出0（绿圈），新找出\(r.newCount)（红圈）  版本 \(appVersion)"
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        return Text(summary)
+            .font(.caption)
+            .foregroundColor(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - Actions
