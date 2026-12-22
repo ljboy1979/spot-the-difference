@@ -16,6 +16,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <tuple>
 #include <utility>
 
 namespace spotdiff {
@@ -279,17 +280,149 @@ static bool statusBadgeBottom(const cv::Mat& img, int& outBottom) {
     return true;
 }
 
+// 定位截图里真正承载游戏画面的水平范围（排除截图外部的黑边/iPhone 界面）。
+static void contentColumns(const cv::Mat& img, int& cx0, int& cx1) {
+    const int H = img.rows, W = img.cols;
+    cx0 = 0;
+    cx1 = W - 1;
+    if (H < 64 || W < 64) return;
+
+    const int y0 = int(H * 0.25), y1 = int(H * 0.75);
+    int nrows = 0;
+    for (int y = y0; y < y1; y += 4) ++nrows;
+    if (nrows == 0) return;
+
+    // 与 Python 的 band.std(axis=0).mean(axis=1) 一致：按列统计 BGR 各通道总体标准差再取均值。
+    std::vector<double> cstd(W, 0.0);
+    std::vector<double> sum(W * 3, 0.0), sq(W * 3, 0.0);
+    for (int y = y0; y < y1; y += 4) {
+        const cv::Vec3b* row = img.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < W; ++x) {
+            for (int c = 0; c < 3; ++c) {
+                double v = row[x][c];
+                sum[x * 3 + c] += v;
+                sq[x * 3 + c] += v * v;
+            }
+        }
+    }
+    for (int x = 0; x < W; ++x) {
+        double avg = 0.0;
+        for (int c = 0; c < 3; ++c) {
+            double mean = sum[x * 3 + c] / nrows;
+            double var = sq[x * 3 + c] / nrows - mean * mean;
+            avg += std::sqrt(std::max(0.0, var));
+        }
+        cstd[x] = avg / 3.0;
+    }
+
+    int k = std::max(5, int(std::lround(W / 64.0)) | 1);
+    k = std::min(k, (W % 2) ? W : (W - 1));
+    if (k < 1) k = 1;
+    std::vector<double> sm(W, 0.0);
+    const int half = k / 2;
+    double maxSm = 0.0;
+    for (int x = 0; x < W; ++x) {
+        double acc = 0.0;
+        for (int d = -half; d <= half; ++d) {
+            int xx = std::min(W - 1, std::max(0, x + d)); // 边缘复制，对齐 BORDER_REPLICATE
+            acc += cstd[xx];
+        }
+        sm[x] = acc / k;
+        maxSm = std::max(maxSm, sm[x]);
+    }
+    if (maxSm <= 0.0) return;
+    const double thr = std::max(4.0, maxSm * 0.08);
+
+    int bestS = -1, bestE = -1, s = -1;
+    for (int x = 0; x < W; ++x) {
+        bool v = sm[x] > thr;
+        if (v && s < 0) s = x;
+        else if (!v && s >= 0) {
+            if (x - 1 - s > bestE - bestS) { bestS = s; bestE = x - 1; }
+            s = -1;
+        }
+    }
+    if (s >= 0 && W - 1 - s > bestE - bestS) { bestS = s; bestE = W - 1; }
+    if (bestS < 0 || bestE - bestS + 1 < int(W * 0.25)) return;
+    int span = bestE - bestS + 1;
+    int inset = std::max(2, int(std::lround(span * 0.01)));
+    if (span > 8 * inset) {
+        cx0 = bestS + inset;
+        cx1 = bestE - inset;
+    } else {
+        cx0 = bestS;
+        cx1 = bestE;
+    }
+}
+
+// 先找两幅画面中间那条横条：位于整幅图中部、横跨内容区、厚度远小于宽度（长宽比 >= 8）
+// 的低方差横带；再以横条上下边缘为起点向两侧对称展开，直到遇到背景留白（rowstd<=20）。
+static bool panelsFromDivider(const std::vector<double>& rowstd, int width, int H,
+                              int badgeBottom,
+                              std::pair<int, int>& outA, std::pair<int, int>& outB) {
+    const int ylo = int(H * 0.28), yhi = int(H * 0.72);
+    std::vector<std::pair<int, int>> bands;
+    bool inb = false;
+    int s = 0;
+    for (int y = ylo; y < yhi; ++y) {
+        bool v = rowstd[y] < 20.0;
+        if (v && !inb) { inb = true; s = y; }
+        else if (!v && inb) { inb = false; bands.emplace_back(s, y - 1); }
+    }
+    if (inb) bands.emplace_back(s, yhi - 1);
+
+    const int minH = std::max(80, int(H * 0.10));
+    bool hasBest = false;
+    std::tuple<double, double, double, double> bestScore;
+    std::pair<int, int> bestA, bestB;
+    for (const auto& b : bands) {
+        int g0 = b.first, g1 = b.second;
+        int gapH = g1 - g0 + 1;
+        double aspect = width / double(gapH);
+        if (aspect < 8.0) continue;
+        double cy = 0.5 * (g0 + g1);
+        if (std::fabs(cy - H * 0.5) > H * 0.22) continue;
+        int top = g0 - 1;
+        while (top > 0 && rowstd[top - 1] > 20.0 &&
+               (badgeBottom < 0 || top - 1 > badgeBottom)) {
+            --top;
+        }
+        int bot = g1 + 1;
+        while (bot + 1 < H && rowstd[bot + 1] > 20.0) ++bot;
+        int hA = g0 - top, hB = bot - g1;
+        if (hA < minH || hB < minH) continue;
+        double ratio = std::min(hA, hB) / double(std::max(hA, hB));
+        if (ratio < 0.92) continue;
+        double meanStd = 0.0;
+        for (int y = g0; y <= g1; ++y) meanStd += rowstd[y];
+        meanStd /= gapH;
+        auto score = std::make_tuple(ratio, -std::fabs(cy - H * 0.5) / H, aspect, -meanStd);
+        if (!hasBest || score > bestScore) {
+            hasBest = true;
+            bestScore = score;
+            bestA = {top, g0 - 1};
+            bestB = {g1 + 1, bot};
+        }
+    }
+    if (!hasBest) return false;
+    outA = bestA;
+    outB = bestB;
+    return true;
+}
+
 static bool findPanels(const cv::Mat& img, PanelSplit& out, std::string& err) {
     const int H = img.rows, W = img.cols;
-    std::vector<double> rowstd(H, 0.0);
+    int cx0 = 0, cx1 = W - 1;
+    contentColumns(img, cx0, cx1);
 
-    // numpy: img[:, ::4].std(axis=1).mean(axis=1) -- population std per channel
+    std::vector<double> rowstd(H, 0.0);
+    // numpy: img[:, cx0:cx1+1:4].std(axis=1).mean(axis=1) -- population std per channel
     for (int y = 0; y < H; ++y) {
         const cv::Vec3b* row = img.ptr<cv::Vec3b>(y);
         double sum[3] = {0, 0, 0};
         double sq[3] = {0, 0, 0};
         int n = 0;
-        for (int x = 0; x < W; x += 4) {
+        for (int x = cx0; x <= cx1; x += 4) {
             const cv::Vec3b& p = row[x];
             for (int c = 0; c < 3; ++c) {
                 double v = p[c];
@@ -310,82 +443,89 @@ static bool findPanels(const cv::Mat& img, PanelSplit& out, std::string& err) {
         rowstd[y] = avgstd;
     }
 
-    std::vector<std::pair<int, int>> runsAll;
-    bool inb = false;
-    int s = 0;
-    for (int y = 0; y < H; ++y) {
-        bool content = rowstd[y] > 40.0;
-        if (content && !inb) {
-            inb = true;
-            s = y;
-        } else if (!content && inb) {
-            inb = false;
-            runsAll.emplace_back(s, y - 1);
-        }
-    }
-    if (inb) runsAll.emplace_back(s, H - 1);
-
-    std::vector<std::pair<int, int>> runs;
-    for (const auto& r : runsAll) {
-        if (r.second - r.first + 1 >= 250) runs.push_back(r);
-    }
-    if (runs.size() < 2) {
-        std::ostringstream os;
-        os << "未找到上下两幅画面 (runs=" << runs.size() << ")";
-        err = os.str();
-        return false;
-    }
-    std::sort(runs.begin(), runs.end(), [](const std::pair<int, int>& x, const std::pair<int, int>& y) {
-        return (x.second - x.first) > (y.second - y.first);
-    });
-    if (runs.size() > 2) runs.resize(2);
-
-    // 画面内部整条低对比色带可能把顶部切成一小段；先接主画面上方间隙 <=60px 的较长内容段
-    // （>=40px，排除状态栏小图标），再沿顶部逐行吞掉仍属于画面的低对比薄带（rowstd>20）。
-    std::set<std::pair<int, int>> mainSet(runs.begin(), runs.end());
-    std::vector<std::pair<int, int>> attach;
-    for (const auto& r : runsAll) {
-        if (r.second - r.first + 1 >= 40) attach.push_back(r);
-    }
-    std::sort(attach.begin(), attach.end(), [](const std::pair<int, int>& x, const std::pair<int, int>& y) {
-        return x.second > y.second;
-    });
-    std::sort(runs.begin(), runs.end());
     int badgeBottom = -1;
     bool hasBadge = statusBadgeBottom(img, badgeBottom);
     std::vector<std::pair<int, int>> panels;
-    for (size_t pi = 0; pi < runs.size(); ++pi) {
-        int s0 = runs[pi].first, e0 = runs[pi].second, top = s0;
-        // 第一幅画面上方若已识别到成排状态徽章，向上回填不得越过徽章下缘（心数/计时/徽章不属于画面）
-        int limit = (pi == 0 && hasBadge && badgeBottom < s0) ? badgeBottom : -1;
-        for (const auto& ar : attach) {
-            if (mainSet.count(ar) || ar.second >= top) continue;
-            // 上一面板已向下扩展到的片段属于上一面板，不能被下一面板的顶部回填抢走。
-            if (!panels.empty() && ar.second <= panels.back().second) continue;
-            if (limit >= 0 && ar.second <= limit) continue;
-            if (top - ar.second - 1 > 60) break;
-            top = ar.first;
-        }
-        while (top > 0 && rowstd[top - 1] > 20.0 && (limit < 0 || top - 1 > limit)) --top;
-        int bot = e0;
-        while (bot + 1 < H && rowstd[bot + 1] > 20.0) ++bot;
-        panels.emplace_back(top, bot);
-    }
-    if (panels.size() == 2 && panels[1].first <= panels[0].second) {
-        // 兜底：两块面板重叠时，在两个主锚点之间找最低对比分隔带切开，避免 B 包含 A 导致零差异。
-        const int aAnchorB = runs[0].second;
-        const int bAnchorT = runs[1].first;
-        if (bAnchorT > aAnchorB) {
-            int cut = aAnchorB;
-            double best = rowstd[aAnchorB];
-            for (int y = aAnchorB + 1; y <= bAnchorT; ++y) {
-                if (rowstd[y] < best) {
-                    best = rowstd[y];
-                    cut = y;
-                }
+    std::pair<int, int> divA, divB;
+    if (panelsFromDivider(rowstd, cx1 - cx0 + 1, H, badgeBottom, divA, divB)) {
+        panels.push_back(divA);
+        panels.push_back(divB);
+    } else {
+        // 回退：没有清晰横条（例如条纹分隔/画面自带复杂边框）时，按行方差分段取上下两块。
+        std::vector<std::pair<int, int>> runsAll;
+        bool inb = false;
+        int s = 0;
+        for (int y = 0; y < H; ++y) {
+            bool content = rowstd[y] > 40.0;
+            if (content && !inb) {
+                inb = true;
+                s = y;
+            } else if (!content && inb) {
+                inb = false;
+                runsAll.emplace_back(s, y - 1);
             }
-            panels[0].second = cut;
-            panels[1].first = cut + 1;
+        }
+        if (inb) runsAll.emplace_back(s, H - 1);
+
+        std::vector<std::pair<int, int>> runs;
+        for (const auto& r : runsAll) {
+            if (r.second - r.first + 1 >= 250) runs.push_back(r);
+        }
+        if (runs.size() < 2) {
+            std::ostringstream os;
+            os << "未找到上下两幅画面 (runs=" << runs.size() << ")";
+            err = os.str();
+            return false;
+        }
+        std::sort(runs.begin(), runs.end(), [](const std::pair<int, int>& x, const std::pair<int, int>& y) {
+            return (x.second - x.first) > (y.second - y.first);
+        });
+        if (runs.size() > 2) runs.resize(2);
+
+        // 画面内部整条低对比色带可能把顶部切成一小段；先接主画面上方间隙 <=60px 的较长内容段
+        // （>=40px，排除状态栏小图标），再沿顶部逐行吞掉仍属于画面的低对比薄带（rowstd>20）。
+        std::set<std::pair<int, int>> mainSet(runs.begin(), runs.end());
+        std::vector<std::pair<int, int>> attach;
+        for (const auto& r : runsAll) {
+            if (r.second - r.first + 1 >= 40) attach.push_back(r);
+        }
+        std::sort(attach.begin(), attach.end(), [](const std::pair<int, int>& x, const std::pair<int, int>& y) {
+            return x.second > y.second;
+        });
+        std::sort(runs.begin(), runs.end());
+        for (size_t pi = 0; pi < runs.size(); ++pi) {
+            int s0 = runs[pi].first, e0 = runs[pi].second, top = s0;
+            // 第一幅画面上方若已识别到成排状态徽章，向上回填不得越过徽章下缘（心数/计时/徽章不属于画面）
+            int limit = (pi == 0 && hasBadge && badgeBottom < s0) ? badgeBottom : -1;
+            for (const auto& ar : attach) {
+                if (mainSet.count(ar) || ar.second >= top) continue;
+                // 上一面板已向下扩展到的片段属于上一面板，不能被下一面板的顶部回填抢走。
+                if (!panels.empty() && ar.second <= panels.back().second) continue;
+                if (limit >= 0 && ar.second <= limit) continue;
+                if (top - ar.second - 1 > 60) break;
+                top = ar.first;
+            }
+            while (top > 0 && rowstd[top - 1] > 20.0 && (limit < 0 || top - 1 > limit)) --top;
+            int bot = e0;
+            while (bot + 1 < H && rowstd[bot + 1] > 20.0) ++bot;
+            panels.emplace_back(top, bot);
+        }
+        if (panels.size() == 2 && panels[1].first <= panels[0].second) {
+            // 兜底：两块面板重叠时，在两个主锚点之间找最低对比分隔带切开，避免 B 包含 A 导致零差异。
+            const int aAnchorB = runs[0].second;
+            const int bAnchorT = runs[1].first;
+            if (bAnchorT > aAnchorB) {
+                int cut = aAnchorB;
+                double best = rowstd[aAnchorB];
+                for (int y = aAnchorB + 1; y <= bAnchorT; ++y) {
+                    if (rowstd[y] < best) {
+                        best = rowstd[y];
+                        cut = y;
+                    }
+                }
+                panels[0].second = cut;
+                panels[1].first = cut + 1;
+            }
         }
     }
 
