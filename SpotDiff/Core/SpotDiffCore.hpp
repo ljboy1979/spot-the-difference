@@ -30,6 +30,7 @@ struct Params {
     static constexpr double THIN_FLAT_PEAK_X  = 1.65;
     static constexpr int    MERGE_GAP         = 45;
     static constexpr double MERGE_XOVR        = 0.50;
+    static constexpr double MERGE_WIDTH_RATIO = 0.45; // 相邻大块窄轴不足宽轴该比例 → 两个独立物体，禁止合并
     static constexpr double EDGE_OCC_FRAC     = 0.15;
     static constexpr int    TINY_SIDE         = 20;
     static constexpr int    TINY_SIDE_STRICT  = 16;
@@ -88,6 +89,9 @@ struct Params {
     static constexpr int    SUBTLE_ERODE      = 9;
     static constexpr int    SUBTLE_MIN_PX     = 120;
     static constexpr double SHIFT_OK_FRAC     = 0.068;
+    static constexpr double SHIFT_TRY_FRAC    = 0.020;
+    static constexpr double HOMOG_IMPROVE     = 0.82;
+    static constexpr double MIN_ELLIPSE_AXIS  = 22.0;
 
     static constexpr int    OVERLAY_E         = 40;
     static constexpr int    OVERLAY_G         = 210;
@@ -122,7 +126,8 @@ struct Params {
 struct Spot {
     double cx = 0.0;
     double cy = 0.0;
-    double r = 42.0;
+    double r = 42.0;           // max(ax, ay)：兼容旧逻辑/阅读顺序/数字字号
+    double ax = 42.0, ay = 42.0, angle = 0.0; // 拟合椭圆半轴与角度（deg）
     int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0; // inclusive diff pixel bbox
     double peak = 0.0;
     int rawpx = 0;

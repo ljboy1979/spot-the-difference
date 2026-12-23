@@ -619,6 +619,98 @@ static bool panelsFromDivider(const std::vector<double>& rowstd, int width, int 
     return true;
 }
 
+// 上下两幅画面直接紧贴（无留白/分隔条）时，在内容段内找接缝：
+// 以接缝为界切成上下两块，比较两块画面顶部/底部的灰度相似度与高度平衡；
+// 接缝正确时上下两幅同一场景高度重合，接缝偏移时至少一端错位。
+static double grayMadShift(const cv::Mat& a, const cv::Mat& b, int dy) {
+    const int ha = a.rows, hb = b.rows;
+    int ay0 = 0, by0 = 0, h = 0;
+    if (dy >= 0) { h = std::min(ha - dy, hb); by0 = 0; ay0 = dy; }
+    else { h = std::min(ha, hb + dy); ay0 = 0; by0 = -dy; }
+    if (h <= 0) return 1e9;
+    const int w = std::min(a.cols, b.cols);
+    if (w <= 0) return 1e9;
+    cv::Mat aa = a(cv::Rect(0, ay0, w, h));
+    cv::Mat bb = b(cv::Rect(0, by0, w, h));
+    cv::Mat d;
+    cv::absdiff(aa, bb, d);
+    double s = cv::sum(d)[0];
+    return s / double(h * w);
+}
+
+static double grayMadBest(const cv::Mat& a, const cv::Mat& b) {
+    double best = 1e9;
+    for (int dy = -2; dy <= 2; ++dy) {
+        double m = grayMadShift(a, b, dy);
+        if (m < best) best = m;
+    }
+    return best;
+}
+
+static cv::Mat sampleGray(const cv::Mat& gray, int x0, int x1, int y0, int y1,
+                          int ystep, int xstep) {
+    const int h = (y1 - y0) / ystep + 1;
+    const int w = (x1 - x0) / xstep + 1;
+    cv::Mat out(h, w, CV_32F);
+    for (int yy = 0; yy < h; ++yy) {
+        const uchar* sr = gray.ptr<uchar>(y0 + yy * ystep);
+        float* dr = out.ptr<float>(yy);
+        for (int xx = 0; xx < w; ++xx) {
+            dr[xx] = float(sr[x0 + xx * xstep]);
+        }
+    }
+    return out;
+}
+
+static bool splitTouchingRun(const cv::Mat& img, int cx0, int cx1,
+                             int top, int bot, std::pair<int, int>& outA,
+                             std::pair<int, int>& outB) {
+    const int W = cx1 - cx0 + 1;
+    const int runH = bot - top + 1;
+    if (runH < 400 || runH < W * 0.8 || W < 16) return false;
+    cv::Mat gray;
+    cv::cvtColor(img, gray, cv::COLOR_BGR2GRAY);
+    const int mid = (top + bot) / 2;
+    const int span = std::min(int(runH * 0.15), std::max(40, int(W * 0.15)));
+    const int lo = std::max(top + int(runH * 0.35), mid - span);
+    const int hi = std::min(bot - int(runH * 0.35), mid + span);
+
+    auto scoreAt = [&](int cut, int ystep, int xstep) -> double {
+        const int ha = cut - top + 1, hb = bot - cut;
+        if (std::min(ha, hb) < int(runH * 0.35)) return 1e9;
+        cv::Mat A = sampleGray(gray, cx0, cx1, top, cut, ystep, xstep);
+        cv::Mat B = sampleGray(gray, cx0, cx1, cut + 1, bot, ystep, xstep);
+        const int h = std::min(A.rows, B.rows);
+        if (h < 60) return 1e9;
+        cv::Mat At = A(cv::Rect(0, 0, A.cols, h));
+        cv::Mat Bt = B(cv::Rect(0, 0, B.cols, h));
+        cv::Mat Ab = A(cv::Rect(0, A.rows - h, A.cols, h));
+        cv::Mat Bb = B(cv::Rect(0, B.rows - h, B.cols, h));
+        double topMad = grayMadBest(At, Bt);
+        double botMad = grayMadBest(Ab, Bb);
+        double bal = std::abs(ha - hb) / double(std::max(ha, hb));
+        return 0.5 * (topMad + botMad) + 4.0 * bal;
+    };
+
+    double bestScore = 1e9;
+    int bestCut = -1;
+    for (int cut = lo; cut <= hi; cut += 4) {
+        double sc = scoreAt(cut, 4, 4);
+        if (sc < bestScore) { bestScore = sc; bestCut = cut; }
+    }
+    if (bestCut < 0) return false;
+    const int c0 = bestCut;
+    const int rlo = std::max(lo, c0 - 6), rhi = std::min(hi, c0 + 6);
+    for (int cut = rlo; cut <= rhi; ++cut) {
+        double sc = scoreAt(cut, 2, 3);
+        if (sc < bestScore) { bestScore = sc; bestCut = cut; }
+    }
+    if (bestScore > 45.0) return false;
+    outA = {top, bestCut};
+    outB = {bestCut + 1, bot};
+    return true;
+}
+
 static bool findPanels(const cv::Mat& img, PanelSplit& out, std::string& err) {
     const int H = img.rows, W = img.cols;
     int cx0 = 0, cx1 = W - 1;
@@ -681,11 +773,22 @@ static bool findPanels(const cv::Mat& img, PanelSplit& out, std::string& err) {
             if (r.second - r.first + 1 >= 250) runs.push_back(r);
         }
         if (runs.size() < 2) {
-            std::ostringstream os;
-            os << "未找到上下两幅画面 (runs=" << runs.size() << ")";
-            err = os.str();
-            return false;
+            if (runs.size() == 1) {
+                // 上下两幅画面直接紧贴、无分隔条：在内容段内部按场景自相似性找接缝
+                std::pair<int, int> spA, spB;
+                if (splitTouchingRun(img, cx0, cx1, runs[0].first, runs[0].second, spA, spB)) {
+                    panels.push_back(spA);
+                    panels.push_back(spB);
+                }
+            }
+            if (panels.empty()) {
+                std::ostringstream os;
+                os << "未找到上下两幅画面 (runs=" << runs.size() << ")";
+                err = os.str();
+                return false;
+            }
         }
+        if (panels.empty()) {
         std::sort(runs.begin(), runs.end(), [](const std::pair<int, int>& x, const std::pair<int, int>& y) {
             return (x.second - x.first) > (y.second - y.first);
         });
@@ -736,6 +839,7 @@ static bool findPanels(const cv::Mat& img, PanelSplit& out, std::string& err) {
                 panels[1].first = cut + 1;
             }
         }
+        } // if (panels.empty())
     }
 
     const int a0 = panels[0].first, a1 = panels[0].second;
@@ -864,7 +968,8 @@ static CommonRegion commonRegion(const cv::Mat& A, const cv::Mat& B, int dx, int
     return c;
 }
 
-static double alignQuality(const cv::Mat& Aa, const cv::Mat& Ba) {
+static double alignQuality(const cv::Mat& Aa, const cv::Mat& Ba,
+                           const cv::Mat* valid = nullptr) {
     cv::Mat ga, gb;
     blur3(grayOf(Aa), ga);
     blur3(grayOf(Ba), gb);
@@ -877,6 +982,19 @@ static double alignQuality(const cv::Mat& Aa, const cv::Mat& Ba) {
     int y0 = 8, y1 = h - 20;
     int x0 = 4, x1 = w - 4;
     if (y1 <= y0 || x1 <= x0) return 1.0;
+    if (valid != nullptr && !valid->empty() && valid->rows == h && valid->cols == w) {
+        long long bad = 0, total = 0;
+        for (int y = y0; y < y1; ++y) {
+            const int16_t* row = d.ptr<int16_t>(y);
+            const uchar* vr = valid->ptr<uchar>(y);
+            for (int x = x0; x < x1; ++x) {
+                if (!vr[x]) continue;
+                if (row[x] > 30) ++bad;
+                ++total;
+            }
+        }
+        return total > 0 ? static_cast<double>(bad) / static_cast<double>(total) : 1.0;
+    }
     long long bad = 0, total = 0;
     for (int y = y0; y < y1; ++y) {
         const int16_t* row = d.ptr<int16_t>(y);
@@ -1036,21 +1154,33 @@ static Alignment alignPanels(const cv::Mat& A, const cv::Mat& B) {
         al.hasValid = false;
     };
 
-    if (frac < P::SHIFT_OK_FRAC) {
+    if (frac < P::SHIFT_TRY_FRAC) {
         useShift();
         return al;
     }
 
     AlignResult hr = featureHomography(B, A);
     if (hr.ok) {
+        double fracH = alignQuality(A, hr.Bw, &hr.valid);
+        // 残差本来就不大时，只有单应性确实把残差压到平移的 HOMOG_IMPROVE 倍以下才改用
+        if (frac < P::SHIFT_OK_FRAC && fracH > frac * P::HOMOG_IMPROVE) {
+            useShift();
+            return al;
+        }
         al.A = A; al.B = hr.Bw;
         al.posAx = al.posAy = al.posBx = al.posBy = 0;
         al.method = "homography";
         al.hasValid = true;
         al.valid = hr.valid;
         std::ostringstream os;
-        os << "{\"shift_frac\":" << frac << ",\"homography\":" << hr.info << "}";
+        os << "{\"shift_frac\":" << frac << ",\"homog_frac\":" << fracH
+           << ",\"homography\":" << hr.info << "}";
         al.info = os.str();
+        return al;
+    }
+
+    if (frac < P::SHIFT_OK_FRAC) {
+        useShift();
         return al;
     }
 
@@ -2332,12 +2462,15 @@ static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
 
         if (0 <= gap_y && gap_y <= mergeGap && ox >= P::MERGE_XOVR * std::min(aw, bw)) {
             if (tiny(ai) || tiny(bi) || gap_y <= 1) return true;
+            // 宽窄悬殊：大托盘旁边的小糕点，不因间隙有边缘就并成一块
+            if (std::min(aw, bw) < P::MERGE_WIDTH_RATIO * std::max(aw, bw)) return false;
             int x0 = std::max(a.x0, b.x0), x1 = std::min(a.x1, b.x1);
             int y0 = std::min(a.y1, b.y1) + 1, y1 = std::max(a.y0, b.y0) - 1;
             return bandHasContent(x0, x1, y0, y1, gap_y);
         }
         if (0 <= gap_x && gap_x <= mergeGap && oy >= P::MERGE_XOVR * std::min(ah, bh)) {
             if (tiny(ai) || tiny(bi) || gap_x <= 1) return true;
+            if (std::min(ah, bh) < P::MERGE_WIDTH_RATIO * std::max(ah, bh)) return false;
             int x0 = std::min(a.x1, b.x1) + 1, x1 = std::max(a.x0, b.x0) - 1;
             int y0 = std::max(a.y0, b.y0), y1 = std::min(a.y1, b.y1);
             return bandHasContent(x0, x1, y0, y1, gap_x);
@@ -2612,22 +2745,32 @@ static cv::Mat drawRings(cv::Mat img, const DetectionResult& result,
 
     cv::Mat vis = img.clone();
     cv::Mat overlay = vis.clone();
-    struct C { int x, y, r; };
-    std::vector<C> circles;
+    struct C { int x, y, ax, ay; double angle; };
+    std::vector<C> ellipses;
     for (const auto& s : drawList) {
-        circles.push_back({int(result.posAx + s.cx), int(result.posAy + s.cy), int(s.r)});
-        circles.push_back({int(result.posBx + s.cx), int(result.posBy + s.cy), int(s.r)});
+        double ax = s.ax > 0.0 ? s.ax : s.r;
+        double ay = s.ay > 0.0 ? s.ay : s.r;
+        C eA{int(result.posAx + s.cx), int(result.posAy + s.cy),
+             std::max(1, roundInt(ax)), std::max(1, roundInt(ay)), s.angle};
+        C eB{int(result.posBx + s.cx), int(result.posBy + s.cy),
+             std::max(1, roundInt(ax)), std::max(1, roundInt(ay)), s.angle};
+        ellipses.push_back(eA);
+        ellipses.push_back(eB);
     }
-    for (const auto& c : circles) {
-        cv::circle(overlay, cv::Point(c.x, c.y), c.r, glow, P::RING_THICK + 8, cv::LINE_AA);
+    for (const auto& c : ellipses) {
+        cv::ellipse(overlay, cv::Point(c.x, c.y), cv::Size(c.ax, c.ay), c.angle,
+                    0, 360, glow, P::RING_THICK + 8, cv::LINE_AA);
     }
     cv::addWeighted(overlay, 0.35, vis, 0.65, 0, vis);
-    for (const auto& c : circles) {
-        cv::circle(vis, cv::Point(c.x, c.y), c.r, color, P::RING_THICK, cv::LINE_AA);
-        int innerR = c.r - P::RING_THICK / 2 - 1;
+    for (const auto& c : ellipses) {
+        cv::ellipse(vis, cv::Point(c.x, c.y), cv::Size(c.ax, c.ay), c.angle,
+                    0, 360, color, P::RING_THICK, cv::LINE_AA);
+        int ix = c.ax - (P::RING_THICK / 2 + 1);
+        int iy = c.ay - (P::RING_THICK / 2 + 1);
         int innerT = std::max(2, P::RING_THICK / 2 - 3);
-        if (innerR > 0) {
-            cv::circle(vis, cv::Point(c.x, c.y), innerR, inner, innerT, cv::LINE_AA);
+        if (ix > 1 && iy > 1) {
+            cv::ellipse(vis, cv::Point(c.x, c.y), cv::Size(ix, iy), c.angle,
+                        0, 360, inner, innerT, cv::LINE_AA);
         }
     }
     std::vector<Spot> ordered = readingOrder(drawList);
@@ -2906,6 +3049,7 @@ static std::vector<Spot> rescueSpots(const cv::Mat& dE, const cv::Mat& vecDiff,
         if (isShiftGhost(gA, gB, hx0, hy0, hx1, hy1, peak, tHi, g)) continue;
         Spot s;
         s.cx = cx; s.cy = cy; s.r = rad;
+        s.ax = rad; s.ay = rad; s.angle = 0.0;
         s.bx0 = hx0; s.by0 = hy0; s.bx1 = hx1; s.by1 = hy1;
         s.peak = peak; s.rawpx = rawpx; s.parts = 1;
         s.subtle = false; s.small = true; s.thin = false; s.existing = false;
@@ -3123,19 +3267,27 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
             std::vector<cv::Point2f> pf;
             pf.reserve(g.pts.size());
             for (const auto& pt : g.pts) pf.emplace_back((float)pt.x, (float)pt.y);
-            cv::Point2f center;
-            float radius = 0.0f;
-            cv::minEnclosingCircle(pf, center, radius);
-            s.cx = center.x;
-            s.cy = center.y;
-            s.r = std::max<double>(P::MIN_RADIUS * geom,
-                                   double(radius) + P::CIRCLE_MARGIN * geom);
+            cv::RotatedRect rr = cv::minAreaRect(pf);
+            s.cx = rr.center.x;
+            s.cy = rr.center.y;
+            double ax = 0.5 * std::max(double(rr.size.width), 2.0) + P::CIRCLE_MARGIN * geom;
+            double ay = 0.5 * std::max(double(rr.size.height), 2.0) + P::CIRCLE_MARGIN * geom;
+            double mn = P::MIN_ELLIPSE_AXIS * geom;
+            s.ax = std::max(ax, mn);
+            s.ay = std::max(ay, mn);
+            s.angle = rr.angle;
+            s.r = std::max(s.ax, s.ay);
         } else {
             int w_ = g.x1 - g.x0 + 1, h_ = g.y1 - g.y0 + 1;
             s.cx = (g.x0 + g.x1) / 2.0;
             s.cy = (g.y0 + g.y1) / 2.0;
-            s.r = std::max<double>(P::MIN_RADIUS * geom,
-                                   0.5 * std::max(w_, h_) + P::CIRCLE_MARGIN * geom);
+            double ax = 0.5 * w_ + P::CIRCLE_MARGIN * geom;
+            double ay = 0.5 * h_ + P::CIRCLE_MARGIN * geom;
+            double mn = P::MIN_ELLIPSE_AXIS * geom;
+            s.ax = std::max(ax, mn);
+            s.ay = std::max(ay, mn);
+            s.angle = 0.0;
+            s.r = std::max(s.ax, s.ay);
         }
         s.bx0 = g.x0; s.by0 = g.y0; s.bx1 = g.x1; s.by1 = g.y1;
         s.peak = g.peak;
