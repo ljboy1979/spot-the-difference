@@ -92,6 +92,7 @@ struct Params {
     static constexpr double SHIFT_TRY_FRAC    = 0.020;
     static constexpr double HOMOG_IMPROVE     = 0.82;
     static constexpr double MIN_ELLIPSE_AXIS  = 22.0;
+    static constexpr double EDGE_SAT_BONUS    = 5.0;  // 细长边缘残差端点外侧独立小核心的裁剪加分
 
     static constexpr int    OVERLAY_E         = 40;
     static constexpr int    OVERLAY_G         = 210;
@@ -137,6 +138,7 @@ struct Spot {
     bool thin = false;
     bool existing = false;
     bool rescued = false;
+    bool edgeSat = false;      // 由细长边缘残差端点外侧拆出的独立小核心
     double score = 0.0;
 };
 

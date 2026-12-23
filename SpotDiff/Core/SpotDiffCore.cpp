@@ -47,6 +47,7 @@ struct Group {
     bool subtle = false;
     bool small = false;
     bool thin = false;
+    bool edgeSat = false;      // 细长边缘残差端点外侧的独立小核心（真实局部差异）
 };
 
 static double medianOf(std::vector<double> v) {
@@ -3072,6 +3073,104 @@ static std::vector<Spot> rescueSpots(const cv::Mat& dE, const cv::Mat& vecDiff,
     return picked;
 }
 
+// 细长边缘残差上紧贴端点的小凸起：整组细长笔画是 1px 级对齐残留（如盆沿亮线），
+// 但端点外侧独立的小核心是真实局部差异（如盆沿右端被叶子遮住的一小块）。
+// 返回用该小核心重建的 group；不满足条件返回 false。与 spot_diff._split_thin_edge_satellite 同源。
+static bool splitThinEdgeSatellite(const Group& g, const cv::Mat& dE, const cv::Mat& valid,
+                                   double tHi, double geom, Group& out) {
+    const int H = dE.rows, W = dE.cols;
+    const int xa = std::max(0, g.x0 - 2), ya = std::max(0, g.y0 - 2);
+    const int xb = std::min(W - 1, g.x1 + 2), yb = std::min(H - 1, g.y1 + 2);
+    if (xb < xa || yb < ya) return false;
+    cv::Mat raw = cv::Mat::zeros(yb - ya + 1, xb - xa + 1, CV_8UC1);
+    int rawSum = 0;
+    for (int y = ya; y <= yb; ++y) {
+        const float* drow = dE.ptr<float>(y);
+        const uchar* vrow = valid.ptr<uchar>(y);
+        uchar* rrow = raw.ptr<uchar>(y - ya);
+        for (int x = xa; x <= xb; ++x) {
+            if (vrow[x] != 0 && drow[x] > tHi) {
+                rrow[x - xa] = 1;
+                ++rawSum;
+            }
+        }
+    }
+    if (rawSum < 20) return false;
+    cv::Mat md;
+    cv::dilate(raw, md, cv::Mat::ones(2, 2, CV_8UC1));
+    cv::Mat lab, stats, cents;
+    const int n = cv::connectedComponentsWithStats(md, lab, stats, cents, 8, CV_32S);
+    struct Comp {
+        int area = 0, x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        double cx = 0.0, cy = 0.0;
+    };
+    std::vector<Comp> comps;
+    for (int i = 1; i < n; ++i) {
+        int area = 0, bx0 = W, bx1 = -1, by0 = H, by1 = -1;
+        double sx = 0.0, sy = 0.0;
+        for (int y = ya; y <= yb; ++y) {
+            const uchar* rrow = raw.ptr<uchar>(y - ya);
+            const int* lrow = lab.ptr<int>(y - ya);
+            for (int x = xa; x <= xb; ++x) {
+                if (lrow[x - xa] == i && rrow[x - xa] != 0) {
+                    ++area;
+                    bx0 = std::min(bx0, x); bx1 = std::max(bx1, x);
+                    by0 = std::min(by0, y); by1 = std::max(by1, y);
+                    sx += x; sy += y;
+                }
+            }
+        }
+        if (area < 4) continue;
+        Comp c;
+        c.area = area; c.x0 = bx0; c.x1 = bx1; c.y0 = by0; c.y1 = by1;
+        c.cx = sx / double(area); c.cy = sy / double(area);
+        comps.push_back(c);
+    }
+    if (comps.empty()) return false;
+    const Comp* mainC = &comps[0];
+    for (const auto& c : comps) if (c.area > mainC->area) mainC = &c;
+    const int mw = mainC->x1 - mainC->x0 + 1, mh = mainC->y1 - mainC->y0 + 1;
+    const int mlong = std::max(mw, mh), mshort = std::max(1, std::min(mw, mh));
+    if (mlong < 55.0 * geom || double(mlong) < 3.0 * double(mshort) ||
+        double(mainC->area) / double(mlong) > 5.0 * geom) {
+        return false;
+    }
+    const int satMin = std::max(12, int(std::lround(12.0 * geom)));
+    const double satSide = 12.0 * geom, satDist = 10.0 * geom;
+    const Comp* best = nullptr;
+    for (const auto& c : comps) {
+        if (&c == mainC || c.area < satMin) continue;
+        const int cw = c.x1 - c.x0 + 1, ch = c.y1 - c.y0 + 1;
+        if (double(std::max(cw, ch)) > satSide) continue;
+        const int dx = std::max({mainC->x0 - c.x1, c.x0 - mainC->x1, 0});
+        const int dy = std::max({mainC->y0 - c.y1, c.y0 - mainC->y1, 0});
+        if (dx == 0 && dy == 0) continue;
+        if (std::hypot(double(dx), double(dy)) > satDist) continue;
+        if (best == nullptr || c.area > best->area) best = &c;
+    }
+    if (best == nullptr) return false;
+    out = Group();
+    out.x0 = best->x0; out.y0 = best->y0; out.x1 = best->x1; out.y1 = best->y1;
+    out.rawpx = best->area;
+    out.parts = 1;
+    out.subtle = false;
+    out.small = best->area < P::SMALL_MIN_PX;
+    out.thin = false;
+    out.edgeSat = true;
+    out.peak = 0.0;
+    for (int y = best->y0; y <= best->y1; ++y) {
+        const float* drow = dE.ptr<float>(y);
+        const uchar* vrow = valid.ptr<uchar>(y);
+        for (int x = best->x0; x <= best->x1; ++x) {
+            if (vrow[x] != 0 && drow[x] > tHi) {
+                out.pts.emplace_back(x, y);
+                if (drow[x] > out.peak) out.peak = drow[x];
+            }
+        }
+    }
+    return !out.pts.empty();
+}
+
 static double spotQualityScoreCpp(const Spot& s, const cv::Mat& vecDiff, double tHi) {
     if (s.score > 0.0) return s.score;
     double coh = 0.0, meanNorm = s.peak;
@@ -3098,7 +3197,9 @@ static double spotQualityScoreCpp(const Spot& s, const cv::Mat& vecDiff, double 
     }
     const int cw = std::max(1, s.bx1 - s.bx0 + 1), ch = std::max(1, s.by1 - s.by0 + 1);
     const double aspect = double(std::max(cw, ch)) / double(std::min(cw, ch));
-    return qualityScoreB(s.rawpx, s.peak, coh, aspect, meanNorm, tHi);
+    double sc = qualityScoreB(s.rawpx, s.peak, coh, aspect, meanNorm, tHi);
+    if (s.edgeSat) sc += P::EDGE_SAT_BONUS;
+    return sc;
 }
 
 DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
@@ -3259,10 +3360,9 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
         groups.swap(kept);
     }
     const int Ha = al.A.rows, Wa = al.A.cols;
-    std::vector<Spot> spots;
-    spots.reserve(groups.size());
-    for (const auto& g : groups) {
-        Spot s;
+    const int existNoise = std::max(8, ga(P::EXIST_NOISE_PX, geom));
+    auto buildSpot = [&](const Group& g, Spot& s) {
+        s = Spot();
         if (!g.pts.empty()) {
             std::vector<cv::Point2f> pf;
             pf.reserve(g.pts.size());
@@ -3313,6 +3413,7 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
         s.thin = g.thin;
         s.existing = false;
         s.rescued = false;
+        s.edgeSat = g.edgeSat;
         s.score = 0.0;
         if (!ovRingsUnion.empty()) {     // 候选中心落在原画已圈出绿圈圆盘内 → 老差异
             for (const auto& ring : ovRingsUnion) {
@@ -3329,7 +3430,6 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
                 }
             }
         }
-        const int existNoise = std::max(8, ga(P::EXIST_NOISE_PX, geom));
         if (!s.existing && !ovUnion.empty() && g.rawpx < existNoise) {
             // 极弱碎噪声（圈边/对齐残差）贴近绿圈时仍按邻近描边重叠兜底压掉，避免多出假红圈
             int xs0 = std::max(0, int(s.cx - s.r));
@@ -3341,6 +3441,22 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
                 int ovPx = cv::countNonZero(roi);
                 double ovRatio = double(ovPx) / double(roi.cols * roi.rows);
                 s.existing = ovPx >= ga(P::EXIST_MIN_PX, geom) && ovRatio >= P::EXIST_MIN_RATIO;
+            }
+        }
+    };
+    std::vector<Spot> spots;
+    spots.reserve(groups.size());
+    for (const auto& g : groups) {
+        Spot s;
+        buildSpot(g, s);
+        if (!s.existing) {
+            // 细长边缘残差若在端点外侧带独立小核心，只保留该小核心（真实局部差异），避免大椭圆盖住整条盆沿；
+            // 已落在原画绿圈里的组保持不动，避免把已圈出差异拆成新点。
+            Group sg;
+            if (splitThinEdgeSatellite(g, dE, valid, th.t_hi, geom, sg)) {
+                Spot s2;
+                buildSpot(sg, s2);
+                if (!s2.existing) s = s2;
             }
         }
         spots.push_back(s);
