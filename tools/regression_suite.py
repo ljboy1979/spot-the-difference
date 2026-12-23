@@ -148,7 +148,32 @@ def main():
         if errs:
             failures.append(("boat_lv1", errs))
             print("       -> " + "; ".join(errs))
-    total = len(cases) + 2  # 含 kitchen_lv3 / boat_lv1
+        # App 结果截图作为输入：必须先裁掉旧 App 外框/旧底部文案，再按内嵌游戏画面识别，
+        # 槽位 5(1✓+4?) 与新差异 4 必须仍正确（不能把旧文案当画面/统计）。
+        appshot = IOS_DIR / "tools" / "fixtures" / "appshot_v119.jpg"
+        r = sd.detect(str(appshot))
+        slots = r["slots"]
+        new = [s for s in r["spots"] if not s["existing"]]
+        raw = cv2.imread(str(appshot))
+        errs = []
+        if not r.get("cropped_app"):
+            errs.append("未裁剪内嵌 App 截图")
+        if raw is not None:
+            ih, iw = r["img"].shape[:2]
+            if not (iw < raw.shape[1] * 0.85 and ih < raw.shape[0] * 0.85):
+                errs.append(f"裁剪尺寸异常 {iw}x{ih} (原 {raw.shape[1]}x{raw.shape[0]})")
+        if (slots["total"], slots["check"], slots["question"]) != (5, 1, 4):
+            errs.append(f"slots={slots}")
+        if len(new) != 4 or len(r["spots"]) != 5:
+            errs.append(f"spots={len(r['spots'])} new={len(new)}")
+        status = "PASS" if not errs else "FAIL"
+        print(f"[{status}] appshot_v119: n={len(r['spots'])} ex={len(r['spots']) - len(new)} new={len(new)} "
+              f"slots=({slots['total']},{slots['check']},{slots['question']}) "
+              f"crop={r.get('cropped_app')} size={r['img'].shape[1]}x{r['img'].shape[0]} ms={r.get('ms', 0):.0f}")
+        if errs:
+            failures.append(("appshot_v119", errs))
+            print("       -> " + "; ".join(errs))
+    total = len(cases) + 3  # 含 kitchen_lv3 / boat_lv1 / appshot_v119
     if failures:
         print(f"\n回归失败 {len(failures)}/{total}")
         return 1

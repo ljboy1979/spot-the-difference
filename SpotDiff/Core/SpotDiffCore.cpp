@@ -93,6 +93,71 @@ static int ga(int n, double g) {
     return std::max(4, roundInt(double(n) * g * g));
 }
 
+// 返回最长一段连续 True（允许中间短暂中断 <= maxGap），与 spot_diff.py 同源。
+static void longestTrueRun(const std::vector<uchar>& mask, int maxGap,
+                           int& bestLen, int& bestS, int& bestE) {
+    bestLen = 0; bestS = 0; bestE = -1;
+    int n = static_cast<int>(mask.size()), i = 0;
+    while (i < n) {
+        if (mask[i] == 0) { ++i; continue; }
+        int s = i, last = i;
+        while (i < n) {
+            if (mask[i] != 0) { last = i; ++i; }
+            else if (i - last <= maxGap) { ++i; }
+            else { break; }
+        }
+        if (last - s + 1 > bestLen) { bestLen = last - s + 1; bestS = s; bestE = last; }
+        i = std::max(i, last + 1);
+    }
+}
+
+// 若输入本身是 App 结果截图（游戏画面嵌在手机界面/卡片里），裁出内嵌游戏画面。
+// 左右留白对称且四边都有留白才裁；普通游戏原图内容铺满整宽，不会被剪。最多 3 层。
+static cv::Mat cropEmbeddedApp(const cv::Mat& src) {
+    cv::Mat cur = src;
+    for (int iter = 0; iter < 3; ++iter) {
+        int H = cur.rows, W = cur.cols;
+        if (H < 200 || W < 200) break;
+        cv::Mat hsv;
+        cv::cvtColor(cur, hsv, cv::COLOR_BGR2HSV);
+        std::vector<int> colCnt(W, 0), rowCnt(H, 0);
+        for (int y = 0; y < H; ++y) {
+            const uchar* s = hsv.ptr<uchar>(y) + 1;
+            for (int x = 0; x < W; ++x) {
+                if (s[x * 3] > 28) ++colCnt[x];
+            }
+        }
+        std::vector<uchar> colMask(W);
+        for (int x = 0; x < W; ++x) colMask[x] = (colCnt[x] > 0.25 * H) ? 1 : 0;
+        int cw = 0, cx0 = 0, cx1 = -1;
+        longestTrueRun(colMask, std::max(2, roundInt(W * 0.005)), cw, cx0, cx1);
+        if (cw <= 0) break;
+        const int spanW = cx1 - cx0 + 1;
+        for (int y = 0; y < H; ++y) {
+            const uchar* s = hsv.ptr<uchar>(y) + 1;
+            int cnt = 0;
+            for (int x = cx0; x <= cx1; ++x) {
+                if (s[x * 3] > 28) ++cnt;
+            }
+            rowCnt[y] = cnt;
+        }
+        std::vector<uchar> rowMask(H);
+        for (int y = 0; y < H; ++y) rowMask[y] = (rowCnt[y] > 0.45 * spanW) ? 1 : 0;
+        int rh = 0, ry0 = 0, ry1 = -1;
+        longestTrueRun(rowMask, std::max(2, roundInt(H * 0.005)), rh, ry0, ry1);
+        if (rh <= 0) break;
+        const double l = double(cx0) / W, r = double(W - 1 - cx1) / W;
+        const double t = double(ry0) / H, b = double(H - 1 - ry1) / H;
+        if (!(cw >= 0.30 * W && rh >= 0.30 * H &&
+              l >= 0.015 && r >= 0.015 && std::fabs(l - r) <= 0.025 &&
+              t >= 0.015 && b >= 0.015 && std::fabs(t - b) <= 0.15)) {
+            break;
+        }
+        cur = cur(cv::Rect(cx0, ry0, cx1 - cx0 + 1, ry1 - ry0 + 1)).clone();
+    }
+    return cur;
+}
+
 // 最小二乘拟合圆：x²+y² = 2·cx·x + 2·cy·y + c → (cx, cy, r)
 static bool fitCircleLS(const std::vector<cv::Point>& pts, double& cx, double& cy, double& rad) {
     if (pts.size() < 6) return false;
@@ -2606,11 +2671,12 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
         res.error = "输入不是有效的 BGR 图片";
         return res;
     }
-    res.image = bgr.clone();
+    cv::Mat work = cropEmbeddedApp(bgr);
+    res.image = work.clone();
 
     PanelSplit ps;
     std::string err;
-    if (!findPanels(bgr, ps, err)) {
+    if (!findPanels(work, ps, err)) {
         res.error = err;
         return res;
     }
@@ -2618,9 +2684,9 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
     res.panelB = ps.b;
     const PanelRect& pA = ps.a;
     const PanelRect& pB = ps.b;
-    Slots slotsEarly = readStatusSlots(bgr, pA.y0);
-    cv::Mat A = bgr(cv::Rect(pA.x0, pA.y0, pA.x1 - pA.x0 + 1, pA.y1 - pA.y0 + 1)).clone();
-    cv::Mat B = bgr(cv::Rect(pB.x0, pB.y0, pB.x1 - pB.x0 + 1, pB.y1 - pB.y0 + 1)).clone();
+    Slots slotsEarly = readStatusSlots(work, pA.y0);
+    cv::Mat A = work(cv::Rect(pA.x0, pA.y0, pA.x1 - pA.x0 + 1, pA.y1 - pA.y0 + 1)).clone();
+    cv::Mat B = work(cv::Rect(pB.x0, pB.y0, pB.x1 - pB.x0 + 1, pB.y1 - pB.y0 + 1)).clone();
 
     Alignment al = alignPanels(A, B);
     if (al.A.empty() || al.B.empty() || al.A.size() != al.B.size()) {
@@ -2891,7 +2957,7 @@ AnnotateOutput annotateBuffer(const std::vector<unsigned char>& bytes,
         out.result = std::move(res);
         return out;
     }
-    cv::Mat vis = draw(img, res, drawAll, rectMode);
+    cv::Mat vis = draw(res.image, res, drawAll, rectMode);
     std::vector<unsigned char> enc;
     if (!encodeJpeg(vis, enc, 92)) {
         out.error = "JPEG 编码失败";
