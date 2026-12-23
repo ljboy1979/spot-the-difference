@@ -3270,8 +3270,23 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
             cv::RotatedRect rr = cv::minAreaRect(pf);
             s.cx = rr.center.x;
             s.cy = rr.center.y;
-            double ax = 0.5 * std::max(double(rr.size.width), 2.0) + P::CIRCLE_MARGIN * geom;
-            double ay = 0.5 * std::max(double(rr.size.height), 2.0) + P::CIRCLE_MARGIN * geom;
+            double hw = 0.5 * std::max(double(rr.size.width), 2.0);
+            double hh = 0.5 * std::max(double(rr.size.height), 2.0);
+            // minAreaRect 的外接椭圆内切于旋转矩形，角上的差异像素会落出椭圆/压线：
+            // 按点集在旋转坐标系下的最大归一化半径放大半轴，确保差异像素全部包住后再加描边余量。
+            const double ar = double(rr.angle) * CV_PI / 180.0;
+            const double ca = std::cos(ar), sa = std::sin(ar);
+            double rnorm = 1.0;
+            for (const auto& pt : pf) {
+                double dx_ = double(pt.x) - s.cx, dy_ = double(pt.y) - s.cy;
+                double lx = dx_ * ca + dy_ * sa;
+                double ly = -dx_ * sa + dy_ * ca;
+                double rn = std::hypot(lx / hw, ly / hh);
+                if (rn > rnorm) rnorm = rn;
+            }
+            rnorm = std::min(std::max(rnorm, 1.0), 2.0);
+            double ax = hw * rnorm + P::CIRCLE_MARGIN * geom;
+            double ay = hh * rnorm + P::CIRCLE_MARGIN * geom;
             double mn = P::MIN_ELLIPSE_AXIS * geom;
             s.ax = std::max(ax, mn);
             s.ay = std::max(ay, mn);
