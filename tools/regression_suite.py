@@ -173,7 +173,37 @@ def main():
         if errs:
             failures.append(("appshot_v119", errs))
             print("       -> " + "; ".join(errs))
-    total = len(cases) + 3  # 含 kitchen_lv3 / boat_lv1 / appshot_v119
+        # 关卡2 古装场景：10 槽位 9✓+1?，9 个绿圈差异（含紫衣挎包花纹低对比差异）必须全部判已圈出，
+        # 唯一新差异必须是最右石栏杆（上部紫墙 + 下部雕花合并），且不得出现发髻误报/救援误报。
+        castle = IOS_DIR / "tools" / "fixtures" / "castle_lv2.jpg"
+        r = sd.detect(str(castle))
+        slots = r["slots"]
+        new = [s for s in r["spots"] if not s["existing"]]
+        existing = [s for s in r["spots"] if s["existing"]]
+        errs = []
+        if (slots["total"], slots["check"], slots["question"]) != (10, 9, 1):
+            errs.append(f"slots={slots}")
+        if len(new) != 1 or len(r["spots"]) != 10 or len(existing) != 9:
+            errs.append(f"spots={len(r['spots'])} ex={len(existing)} new={len(new)}")
+        if r.get("trimmed", 0) != 0 or r.get("rescued", 0) != 0:
+            errs.append(f"trim={r.get('trimmed')} resc={r.get('rescued')}")
+        ay0, ay1, ax0, ax1 = r["panels"][0]
+        pw, ph = float(ax1 - ax0 + 1), float(ay1 - ay0 + 1)
+        if not any(abs(s["cx"] / pw - 1245.0 / 1279.0) <= 0.04 and
+                   abs(s["cy"] / ph - 466.0 / 853.0) <= 0.05 for s in new):
+            errs.append("新差异未落在最右石栏杆")
+        if not any(abs(s["cx"] / pw - 816.0 / 1279.0) <= 0.04 and
+                   abs(s["cy"] / ph - 572.0 / 853.0) <= 0.05 for s in existing):
+            errs.append("紫衣挎包差异未被判已圈出")
+        status = "PASS" if not errs else "FAIL"
+        print(f"[{status}] castle_lv2: n={len(r['spots'])} ex={len(existing)} new={len(new)} "
+              f"slots=({slots['total']},{slots['check']},{slots['question']}) "
+              f"trim={r.get('trimmed', 0)} resc={r.get('rescued', 0)} ms={r.get('ms', 0):.0f} "
+              f"newpts={[(int(round(s['cx'])), int(round(s['cy']))) for s in new]}")
+        if errs:
+            failures.append(("castle_lv2", errs))
+            print("       -> " + "; ".join(errs))
+    total = len(cases) + 4  # 含 kitchen_lv3 / boat_lv1 / appshot_v119 / castle_lv2
     if failures:
         print(f"\n回归失败 {len(failures)}/{total}")
         return 1

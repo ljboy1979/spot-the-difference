@@ -38,6 +38,16 @@ struct Params {
     static constexpr int    MID_CLOSE_K       = 9;
     static constexpr double MID_COVER_FRAC    = 0.15;
     static constexpr int    MID_EDGE_PAD      = 2;
+    // (e) 平滑色差通道（与 spot_diff.py 同源）：只平滑 Lab 色度 a/b，保留 L 高频雕花
+    static constexpr double SMOOTH_CHROMA_SIGMA = 5.0;
+    static constexpr int    SMOOTH_CLOSE_K      = 7;
+    static constexpr int    SMOOTH_MIN_PX       = 250;
+    static constexpr int    SMOOTH_MIN_BOX      = 700;
+    static constexpr double SMOOTH_MIN_COH      = 0.72;
+    static constexpr double SMOOTH_MEAN_K       = 1.15;
+    static constexpr double SMOOTH_MAX_ASPECT   = 4.0;
+    static constexpr double SMOOTH_MIN_FILL     = 0.10;
+    static constexpr double SMOOTH_COVER_FRAC   = 0.15;
     static constexpr int    GAP_DIRECT        = 24;
     static constexpr double BAND_QUIET_FRAC   = 0.12;
     static constexpr int    CIRCLE_MARGIN     = 12;

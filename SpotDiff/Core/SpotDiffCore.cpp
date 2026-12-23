@@ -1780,6 +1780,146 @@ static std::vector<Blob> detectCandidates(const cv::Mat& dE, const cv::Mat& usab
     return blobs;
 }
 
+// (e) smooth chroma difference: blur Lab a/b channels only (L stays sharp so carved
+// patterns keep their high-frequency signal), then diff. JPEG 4:2:0 chroma block
+// phase/bleed noise is high-frequency and decays under the blur, while real colour
+// patches / faded reliefs survive as coherent low-contrast regions.
+static cv::Mat smoothChromaDiff(const cv::Mat& Aa, const cv::Mat& Ba, const cv::Mat& usable,
+                                double geom, cv::Mat* vecOut = nullptr) {
+    cv::Mat La8, Lb8;
+    cv::cvtColor(Aa, La8, cv::COLOR_BGR2Lab);
+    cv::cvtColor(Ba, Lb8, cv::COLOR_BGR2Lab);
+    cv::Mat La, Lb;
+    La8.convertTo(La, CV_32FC3);
+    Lb8.convertTo(Lb, CV_32FC3);
+    std::vector<cv::Mat> pa, pb;
+    cv::split(La, pa);
+    cv::split(Lb, pb);
+    const double sig = P::SMOOTH_CHROMA_SIGMA * geom;
+    cv::GaussianBlur(pa[1], pa[1], cv::Size(0, 0), sig);
+    cv::GaussianBlur(pa[2], pa[2], cv::Size(0, 0), sig);
+    cv::GaussianBlur(pb[1], pb[1], cv::Size(0, 0), sig);
+    cv::GaussianBlur(pb[2], pb[2], cv::Size(0, 0), sig);
+
+    const int h = Aa.rows, w = Aa.cols;
+    const double g = geomOf(w);
+    const int by0 = std::max(1, roundInt(6.0 * g));
+    const int by1 = std::max(1, roundInt(18.0 * g));
+    const int bx = std::max(1, roundInt(3.0 * g));
+    cv::Mat dE(h, w, CV_32FC1, cv::Scalar(0));
+    cv::Mat vec;
+    if (vecOut) vec = cv::Mat::zeros(h, w, CV_32FC3);
+    const float scale = 100.0f / 255.0f;
+    for (int y = 0; y < h; ++y) {
+        const float* la0 = pa[0].ptr<float>(y);
+        const float* la1 = pa[1].ptr<float>(y);
+        const float* la2 = pa[2].ptr<float>(y);
+        const float* lb0 = pb[0].ptr<float>(y);
+        const float* lb1 = pb[1].ptr<float>(y);
+        const float* lb2 = pb[2].ptr<float>(y);
+        const uchar* urow = usable.ptr<uchar>(y);
+        float* drow = dE.ptr<float>(y);
+        cv::Vec3f* vrow = vecOut ? vec.ptr<cv::Vec3f>(y) : nullptr;
+        for (int x = 0; x < w; ++x) {
+            float v = 0.0f, dl = 0.0f, da = 0.0f, db = 0.0f;
+            if (urow[x] != 0 && y >= by0 && y < h - by1 && x >= bx && x < w - bx) {
+                dl = la0[x] * scale - lb0[x] * scale;
+                da = la1[x] - lb1[x];
+                db = la2[x] - lb2[x];
+                v = std::sqrt(dl * dl + da * da + db * db);
+            }
+            drow[x] = v;
+            if (vrow) vrow[x] = cv::Vec3f(dl, da, db);
+        }
+    }
+    if (vecOut) *vecOut = std::move(vec);
+    return dE;
+}
+
+static std::vector<Blob> smoothColorCandidates(const cv::Mat& Aa, const cv::Mat& Ba,
+                                               const cv::Mat& dE, const cv::Mat& usable,
+                                               const cv::Mat& validStat, double geom,
+                                               const std::vector<Blob>& existing) {
+    (void)dE;
+    const int H = Aa.rows, W = Aa.cols;
+    const double g = geom;
+    cv::Mat vecS;
+    cv::Mat dES = smoothChromaDiff(Aa, Ba, usable, g, &vecS);
+    Thresholds ts = adaptiveThresholds(dES, validStat);
+    const double tSlo = ts.t_lo;
+    cv::Mat base = thresholdMask(dES, usable, tSlo);
+    cv::Mat closed;
+    cv::morphologyEx(base, closed, cv::MORPH_CLOSE, ellipseKernel(gk(P::SMOOTH_CLOSE_K, g)));
+    cv::Mat lab, stats, cents;
+    int n = cv::connectedComponentsWithStats(closed, lab, stats, cents, 8, CV_32S);
+    cv::Mat covered = cv::Mat::zeros(H, W, CV_8UC1);
+    for (const auto& b : existing) {
+        int cx0 = std::max(0, b.x0), cy0 = std::max(0, b.y0);
+        int cx1 = std::min(W - 1, b.x1), cy1 = std::min(H - 1, b.y1);
+        if (cx1 >= cx0 && cy1 >= cy0) {
+            cv::Rect r(cx0, cy0, cx1 - cx0 + 1, cy1 - cy0 + 1);
+            covered(r).setTo(1);
+        }
+    }
+    const int minPx = ga(P::SMOOTH_MIN_PX, g);
+    const int minBox = ga(P::SMOOTH_MIN_BOX, g);
+    std::vector<Blob> out;
+    for (int i = 1; i < n; ++i) {
+        int bx = stats.at<int>(i, cv::CC_STAT_LEFT);
+        int by = stats.at<int>(i, cv::CC_STAT_TOP);
+        int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
+        int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+        int barea = stats.at<int>(i, cv::CC_STAT_AREA);
+        if (barea < minBox) continue;
+        cv::Rect rect(bx, by, bw, bh);
+        cv::Mat labSl = lab(rect), baseSl = base(rect), covSl = covered(rect);
+        cv::Mat dSl = dES(rect), vecSl = vecS(rect);
+        int rawpx = 0, coveredPx = 0;
+        int minx = W, miny = H, maxx = -1, maxy = -1;
+        double peak = 0.0, sx = 0.0, sy = 0.0, sz = 0.0, sn = 0.0;
+        std::vector<cv::Point> pts;
+        for (int yy = 0; yy < bh; ++yy) {
+            const int* lr = labSl.ptr<int>(yy);
+            const uchar* br = baseSl.ptr<uchar>(yy);
+            const uchar* cr = covSl.ptr<uchar>(yy);
+            const float* dr = dSl.ptr<float>(yy);
+            const cv::Vec3f* vr = vecSl.ptr<cv::Vec3f>(yy);
+            for (int xx = 0; xx < bw; ++xx) {
+                if (lr[xx] != i || br[xx] == 0) continue;
+                ++rawpx;
+                if (cr[xx] > 0) ++coveredPx;
+                if (dr[xx] > peak) peak = dr[xx];
+                pts.emplace_back(bx + xx, by + yy);
+                if (bx + xx < minx) minx = bx + xx;
+                if (bx + xx > maxx) maxx = bx + xx;
+                if (by + yy < miny) miny = by + yy;
+                if (by + yy > maxy) maxy = by + yy;
+                sx += vr[xx][0]; sy += vr[xx][1]; sz += vr[xx][2];
+                sn += std::sqrt(vr[xx][0] * vr[xx][0] + vr[xx][1] * vr[xx][1] +
+                                vr[xx][2] * vr[xx][2]);
+            }
+        }
+        if (rawpx < minPx) continue;
+        const int cw = maxx - minx + 1, ch = maxy - miny + 1;
+        if (cw <= 0 || ch <= 0 || cw * ch < minBox) continue;
+        const double aspect = double(std::max(cw, ch)) / double(std::min(cw, ch));
+        if (aspect > P::SMOOTH_MAX_ASPECT) continue;
+        if (rawpx < P::SMOOTH_MIN_FILL * cw * ch) continue;
+        if (coveredPx > P::SMOOTH_COVER_FRAC * rawpx) continue;
+        const double meanNorm = sn / double(rawpx);
+        const double mag = std::sqrt(sx * sx + sy * sy + sz * sz) / double(rawpx);
+        const double coh = std::min(1.2, std::max(0.0, mag / (meanNorm + 1e-6)));
+        if (coh < P::SMOOTH_MIN_COH || meanNorm < P::SMOOTH_MEAN_K * tSlo) continue;
+        Blob b;
+        b.x0 = minx; b.y0 = miny; b.x1 = maxx; b.y1 = maxy;
+        b.rawpx = rawpx; b.peak = peak;
+        b.source = "smooth";
+        b.pts = std::move(pts);
+        out.push_back(std::move(b));
+    }
+    return out;
+}
+
 // ---------------- 5. merge blobs ----------------
 
 static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
@@ -2601,7 +2741,7 @@ static std::vector<Spot> rescueSpots(const cv::Mat& dE, const cv::Mat& vecDiff,
         if (excl.at<uchar>(roundInt(cy), roundInt(cx))) continue;
         double coh = 0.0, meanNorm = 0.0;
         if (hasVec && rawpx > 0) {
-            double mag = std::sqrt(sumX * sumX + sumY * sumY + sumZ * sumZ);
+            double mag = std::sqrt(sumX * sumX + sumY * sumY + sumZ * sumZ) / rawpx;
             meanNorm = sumNorm / rawpx;
             coh = std::min(1.2, std::max(0.0, mag / (meanNorm + 1e-6)));
         }
@@ -2755,6 +2895,10 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
     cv::Mat dE = computeDE(al.A, al.B, valid, &vecDiff);
     Thresholds th = adaptiveThresholds(dE, validStat);
     std::vector<Blob> blobs = detectCandidates(dE, valid, th.t_hi, th.t_lo, geom);
+    {
+        std::vector<Blob> smoothBlobs = smoothColorCandidates(al.A, al.B, dE, valid, validStat, geom, blobs);
+        blobs.insert(blobs.end(), smoothBlobs.begin(), smoothBlobs.end());
+    }
 
     cv::Mat edgeMap = cv::Mat::zeros(al.A.size(), CV_8UC1);
     cv::Mat grayA, grayB;
