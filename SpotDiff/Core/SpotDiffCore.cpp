@@ -1313,6 +1313,29 @@ static std::vector<Ring> mergeRingLists(const std::vector<Ring>& base,
     return out;
 }
 
+// 按圆周白芯/绿晕覆盖率给环检测结果排序，用于按顶部 ✓ 数裁剪多余的误检环。
+static std::vector<Ring> rankRings(const cv::Mat& panel, const std::vector<Ring>& rings,
+                                   bool paleMode = false) {
+    if (rings.empty()) return {};
+    cv::Mat core, glow;
+    ringMasks(panel, core, glow, paleMode);
+    struct ScoredRing { double key; int vis; Ring r; };
+    std::vector<ScoredRing> scored;
+    scored.reserve(rings.size());
+    for (const auto& r : rings) {
+        RingCover cv = ringCover(core, glow, r.cx, r.cy, r.r);
+        scored.push_back({ cv.cf + 0.5 * cv.gf, cv.vis, r });
+    }
+    std::stable_sort(scored.begin(), scored.end(), [](const ScoredRing& a, const ScoredRing& b) {
+        if (a.key != b.key) return a.key > b.key;
+        return a.vis > b.vis;
+    });
+    std::vector<Ring> out;
+    out.reserve(scored.size());
+    for (const auto& s : scored) out.push_back(s.r);
+    return out;
+}
+
 // 边界残缺环恢复：被面板边界裁切的绿圈模板匹配不完整，从剩余白芯/绿晕弧做连通域 + 最小二乘圆拟合 + 覆盖率验证。
 static std::vector<Ring> recoverBorderRings(const cv::Mat& panel, std::vector<Ring> rings,
                                             int target, double g, bool onlyBorder = true, bool paleMode = false) {
@@ -2853,6 +2876,7 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
         for (int which = 0; which < 2; ++which) {
             const cv::Mat& panel = which == 0 ? al.A : al.B;
             std::vector<Ring> rings = overlayRings(panel);
+            bool paleActive = false;
             // 槽位闭环①：顶部 ✓ 数大于识别环数时，先边界残缺弧恢复，再多尺度回退
             if (slotsEarly.valid && slotsEarly.check > int(rings.size())) {
                 const int target = std::min(48, slotsEarly.check);
@@ -2872,8 +2896,16 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
                     if (int(paleRings.size()) >= int(rings.size()) + 3 && int(paleRings.size()) <= cap) {
                         ringsRecovered += std::max(0, int(paleRings.size()) - int(rings.size()));
                         rings = paleRings;
+                        paleActive = true;
                     }
                 }
+            }
+            // 顶部 ✓ 数就是画面里原画绿圈的总数：环检测结果多于该数时，多出来的一律是误检环
+            // （背景窗格/衣服/白瓷器上的类圆纹理）。误检环会屏蔽圈旁真实差异，还会把差异中心
+            // 圈进“已圈出”圆盘判成老差异，必须按圆周覆盖率只保留最可信的 target 个。
+            if (slotsEarly.valid && slotsEarly.check > 0 && int(rings.size()) > slotsEarly.check) {
+                rings = rankRings(panel, rings, paleActive);
+                rings.resize(slotsEarly.check);
             }
             if (rings.empty()) continue;
             ovRingsUnion.insert(ovRingsUnion.end(), rings.begin(), rings.end());

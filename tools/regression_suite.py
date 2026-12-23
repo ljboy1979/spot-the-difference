@@ -203,7 +203,34 @@ def main():
         if errs:
             failures.append(("castle_lv2", errs))
             print("       -> " + "; ".join(errs))
-    total = len(cases) + 4  # 含 kitchen_lv3 / boat_lv1 / appshot_v119 / castle_lv2
+        # 关卡6 场景：11 槽位 10✓+1?，最右人物发髻下的穗子由青色变红色（强色差但紧邻绿圈/被误检环覆盖），
+        # 必须判为新差异（不能因为误检绿圈把中心圈进已圈出圆盘而吞掉），且不得把脸部误报当新差异。
+        level6 = IOS_DIR / "tools" / "fixtures" / "level6_tassel.jpg"
+        r = sd.detect(str(level6))
+        slots = r["slots"]
+        new = [s for s in r["spots"] if not s["existing"]]
+        existing = [s for s in r["spots"] if s["existing"]]
+        errs = []
+        if (slots["total"], slots["check"], slots["question"]) != (11, 10, 1):
+            errs.append(f"slots={slots}")
+        if len(new) != 1 or len(r["spots"]) != 11 or len(existing) != 10:
+            errs.append(f"spots={len(r['spots'])} ex={len(existing)} new={len(new)}")
+        if r.get("rescued", 0) != 0:
+            errs.append(f"resc={r.get('rescued')}")
+        ay0, ay1, ax0, ax1 = r["panels"][0]
+        pw, ph = float(ax1 - ax0 + 1), float(ay1 - ay0 + 1)
+        if not any(abs(s["cx"] / pw - 1088.0 / 1279.0) <= 0.04 and
+                   abs(s["cy"] / ph - 234.0 / 853.0) <= 0.05 for s in new):
+            errs.append("新差异未落在发髻下穗子")
+        status = "PASS" if not errs else "FAIL"
+        print(f"[{status}] level6_tassel: n={len(r['spots'])} ex={len(existing)} new={len(new)} "
+              f"slots=({slots['total']},{slots['check']},{slots['question']}) "
+              f"trim={r.get('trimmed', 0)} resc={r.get('rescued', 0)} ms={r.get('ms', 0):.0f} "
+              f"newpts={[(int(round(s['cx'])), int(round(s['cy']))) for s in new]}")
+        if errs:
+            failures.append(("level6_tassel", errs))
+            print("       -> " + "; ".join(errs))
+    total = len(cases) + 5  # 含 kitchen_lv3 / boat_lv1 / appshot_v119 / castle_lv2 / level6_tassel
     if failures:
         print(f"\n回归失败 {len(failures)}/{total}")
         return 1
