@@ -1179,6 +1179,102 @@ static RingCover ringCover(const cv::Mat& core, const cv::Mat& glow,
     return cv;
 }
 
+// 圆环径向带内的绿晕覆盖率（按画面内可见角度统计）：真圈是绿色实心带，沿径向带取样可区分浅色墙/白边假圆
+static double ringBandGlow(const cv::Mat& glow, double cx, double cy, double rad) {
+    const int h = glow.rows, w = glow.cols;
+    const RingTables& tb = ringTables();
+    int vis = 0, hit = 0;
+    for (int k = 0; k < 72; ++k) {
+        bool anyIn = false, anyGlow = false;
+        for (int di = 0; di < 7; ++di) {
+            const double off = -0.25 * rad + (0.55 * rad) * (double(di) / 6.0);
+            const double rr = rad + off;
+            const int x = static_cast<int>(std::nearbyint(cx + rr * tb.cs[k]));
+            const int y = static_cast<int>(std::nearbyint(cy + rr * tb.sn[k]));
+            if (x >= 0 && x < w && y >= 0 && y < h) {
+                anyIn = true;
+                if (glow.at<uchar>(y, x)) anyGlow = true;
+            }
+        }
+        if (anyIn) {
+            ++vis;
+            if (anyGlow) ++hit;
+        }
+    }
+    return vis > 0 ? double(hit) / double(vis) : 0.0;
+}
+
+// 圆环径向带（外缘向内 28% 到略超出外缘）内白芯像素的可见角度覆盖率
+static double ringBandCore(const cv::Mat& core, double cx, double cy, double rad) {
+    const int h = core.rows, w = core.cols;
+    const RingTables& tb = ringTables();
+    int vis = 0, hit = 0;
+    for (int k = 0; k < 72; ++k) {
+        bool anyIn = false, anyCore = false;
+        for (int di = 0; di < 7; ++di) {
+            const double off = -0.28 * rad + (0.34 * rad) * (double(di) / 6.0);
+            const double rr = rad + off;
+            const int x = static_cast<int>(std::nearbyint(cx + rr * tb.cs[k]));
+            const int y = static_cast<int>(std::nearbyint(cy + rr * tb.sn[k]));
+            if (x >= 0 && x < w && y >= 0 && y < h) {
+                anyIn = true;
+                if (core.at<uchar>(y, x)) anyCore = true;
+            }
+        }
+        if (anyIn) {
+            ++vis;
+            if (anyCore) ++hit;
+        }
+    }
+    return vis > 0 ? double(hit) / double(vis) : 0.0;
+}
+
+// 把模板匹配到的白芯半径扩展到整个圆环外缘（绿色带外边界 + 抗锯齿余量）
+static double ringOuterRadius(const cv::Mat& core, const cv::Mat& glow,
+                              double cx, double cy, double rad0) {
+    const int h = glow.rows, w = glow.cols;
+    const int rmin = std::max(8, roundInt(rad0 * 0.55));
+    const int rmax = std::min(std::max(w, h), roundInt(rad0 * 1.65) + 12);
+    if (rmax <= rmin) return rad0;
+    std::vector<double> gfs;
+    std::vector<int> viss;
+    gfs.reserve(rmax - rmin + 1);
+    viss.reserve(rmax - rmin + 1);
+    double peak = 0.0;
+    for (int r = rmin; r <= rmax; ++r) {
+        RingCover cv = ringCover(core, glow, cx, cy, r);
+        gfs.push_back(cv.gf);
+        viss.push_back(cv.vis);
+        peak = std::max(peak, cv.gf);
+    }
+    const double thr = std::max(0.15, 0.55 * peak);
+    std::vector<std::pair<int, int>> runs;
+    int s = -1;
+    for (int i = 0; i <= rmax - rmin; ++i) {
+        const int r = rmin + i;
+        const bool ok = (gfs[i] >= thr && viss[i] >= int(0.4 * 72));
+        if (ok && s < 0) s = r;
+        if (!ok && s >= 0) { runs.emplace_back(s, r - 1); s = -1; }
+    }
+    if (s >= 0) runs.emplace_back(s, rmax);
+    if (runs.empty()) return rad0;
+    auto dist = [&](const std::pair<int, int>& run) {
+        if (run.first <= rad0 && rad0 <= run.second) return 0.0;
+        return std::min(std::fabs(run.first - rad0), std::fabs(run.second - rad0));
+    };
+    const auto best = *std::min_element(runs.begin(), runs.end(),
+        [&](const std::pair<int, int>& a, const std::pair<int, int>& b) { return dist(a) < dist(b); });
+    const int margin = std::max(3, roundInt(0.04 * rad0));
+    return double(best.second + margin);
+}
+
+static void drawRingBand(cv::Mat& mask, double cx, double cy, double radOuter) {
+    const int thick = std::max(8, roundInt(0.26 * radOuter));
+    const cv::Point c(roundInt(cx), roundInt(cy));
+    const int rMid = std::max(1, roundInt(radOuter - 0.5 * thick));
+    cv::circle(mask, c, rMid, cv::Scalar(255), thick);
+}
+
 // 几何识别原画绿色描边圈：白芯圆环模板匹配 + 圆周白芯/绿晕覆盖率验证，
 // 与自然同色背景（亮绿天空/草叶/衣服）及纯白 App 标注圈区分。
 static std::vector<Ring> overlayRings(const cv::Mat& panel, double sc = P::RING_SCALE, bool paleMode = false) {
@@ -1188,9 +1284,9 @@ static std::vector<Ring> overlayRings(const cv::Mat& panel, double sc = P::RING_
     cv::Mat core, glow;
     ringMasks(panel, core, glow, paleMode);
     const double g = geomOf(w);
-    int rLo = std::max(8, roundInt(32.0 * g * sc));
-    int rHi = std::max(rLo + 1, roundInt(112.0 * g * sc));
-    const int pad = roundInt(128.0 * g * sc);
+    int rLo = std::max(8, roundInt(P::RING_R_MIN * g * sc));
+    int rHi = std::max(rLo + 1, roundInt(P::RING_R_MAX * g * sc));
+    const int pad = roundInt((P::RING_R_MAX + P::RING_PAD_EXTRA) * g * sc);
     cv::Mat coreF;
     core.convertTo(coreF, CV_32F);
     cv::Mat cs;
@@ -1230,7 +1326,7 @@ static std::vector<Ring> overlayRings(const cv::Mat& panel, double sc = P::RING_
     const double nms = P::RING_NMS_DIST * g;
     std::vector<RingCand> picked;
     for (const auto& c : cands) {
-        if (c.rad < 32.0 * g || c.rad > 112.0 * g) continue;
+        if (c.rad < P::RING_R_MIN * g || c.rad > P::RING_R_MAX * g) continue;
         bool suppressed = false;
         for (const auto& p : picked) {
             const double dx = c.cx - p.cx, dy = c.cy - p.cy;
@@ -1274,9 +1370,11 @@ static std::vector<Ring> overlayRings(const cv::Mat& panel, double sc = P::RING_
             rings.push_back({bestCx, bestCy, bestRad, c.s, bestGf, bestCf});
         }
     }
-    // 同心候选优先保留圆周覆盖率更高的真实外圈（避免脸部白眼睛凑出的内圈压过真圈）
-    std::stable_sort(rings.begin(), rings.end(), [](const RingScored& a, const RingScored& b) {
-        return (a.cf + 0.5 * a.gf) > (b.cf + 0.5 * b.gf);
+    // 同心/邻近候选优先保留真实圈（白芯 + 整条径向绿晕带覆盖率更高的外圈）
+    std::stable_sort(rings.begin(), rings.end(), [&](const RingScored& a, const RingScored& b) {
+        const double sa = a.cf + 0.8 * ringBandGlow(glow, a.cx, a.cy, a.rad);
+        const double sb = b.cf + 0.8 * ringBandGlow(glow, b.cx, b.cy, b.rad);
+        return sa > sb;
     });
     const double mdist = P::RING_MERGE_DIST * g;
     std::vector<Ring> finalRings;
@@ -1289,7 +1387,10 @@ static std::vector<Ring> overlayRings(const cv::Mat& panel, double sc = P::RING_
                 break;
             }
         }
-        if (!merged) finalRings.push_back({t.cx, t.cy, t.rad});
+        if (!merged) {
+            const double radOuter = ringOuterRadius(core, glow, t.cx, t.cy, t.rad);
+            finalRings.push_back({t.cx, t.cy, radOuter});
+        }
     }
     out.swap(finalRings);
     return out;
@@ -1313,18 +1414,23 @@ static std::vector<Ring> mergeRingLists(const std::vector<Ring>& base,
     return out;
 }
 
-// 按圆周白芯/绿晕覆盖率给环检测结果排序，用于按顶部 ✓ 数裁剪多余的误检环。
+// 按径向绿晕带覆盖率 + 带内白芯覆盖率给环检测结果排序，并抑制同一真圈派生的错位假圈。
+// 绿带权重高于白芯（浅色墙/白边假圆白芯强但绿晕弱）；圆心被更强圈吞没/紧邻（<0.75 倍大圈半径）的候选必是同一圈的错位/内嵌拟合，找茬游戏不会圈里套圈。
 static std::vector<Ring> rankRings(const cv::Mat& panel, const std::vector<Ring>& rings,
                                    bool paleMode = false) {
     if (rings.empty()) return {};
+    const int H = panel.rows, W = panel.cols;
     cv::Mat core, glow;
     ringMasks(panel, core, glow, paleMode);
     struct ScoredRing { double key; int vis; Ring r; };
     std::vector<ScoredRing> scored;
     scored.reserve(rings.size());
     for (const auto& r : rings) {
+        if (!(r.cx >= 0.0 && r.cx <= W - 1.0 && r.cy >= 0.0 && r.cy <= H - 1.0)) continue;
         RingCover cv = ringCover(core, glow, r.cx, r.cy, r.r);
-        scored.push_back({ cv.cf + 0.5 * cv.gf, cv.vis, r });
+        const double gb = ringBandGlow(glow, r.cx, r.cy, r.r);
+        const double cb = ringBandCore(core, r.cx, r.cy, r.r);
+        scored.push_back({ gb + 0.4 * cb, cv.vis, r });
     }
     std::stable_sort(scored.begin(), scored.end(), [](const ScoredRing& a, const ScoredRing& b) {
         if (a.key != b.key) return a.key > b.key;
@@ -1332,7 +1438,15 @@ static std::vector<Ring> rankRings(const cv::Mat& panel, const std::vector<Ring>
     });
     std::vector<Ring> out;
     out.reserve(scored.size());
-    for (const auto& s : scored) out.push_back(s.r);
+    for (const auto& s : scored) {
+        bool suppress = false;
+        for (const auto& f : out) {
+            const double dx = s.r.cx - f.cx, dy = s.r.cy - f.cy;
+            const double lim = 0.75 * std::max(s.r.r, f.r);
+            if (dx * dx + dy * dy < lim * lim) { suppress = true; break; }
+        }
+        if (!suppress) out.push_back(s.r);
+    }
     return out;
 }
 
@@ -1346,13 +1460,11 @@ static std::vector<Ring> recoverBorderRings(const cv::Mat& panel, std::vector<Ri
     const int edgeTol = roundInt(P::BORDER_FIT_TOL * g);
     const int band = roundInt(P::BORDER_BAND * g);
     const int minPx = std::max(8, roundInt(double(P::BORDER_MIN_PX) * g * g));
-    const int thick = std::max(3, roundInt(P::RING_STROKE * g) + 8);
     const double mdist = P::RING_MERGE_DIST * g;
     for (int iter = 0; iter < std::max(0, target - int(rings.size())); ++iter) {
         cv::Mat dm = cv::Mat::zeros(H, W, CV_8UC1);
         for (const auto& r : rings) {
-            cv::circle(dm, cv::Point(roundInt(r.cx), roundInt(r.cy)), roundInt(r.r),
-                       cv::Scalar(255), thick);
+            drawRingBand(dm, r.cx, r.cy, r.r);
         }
         cv::Mat resid = cv::Mat::zeros(H, W, CV_8UC1);
         for (int y = 0; y < H; ++y) {
@@ -1395,7 +1507,7 @@ static std::vector<Ring> recoverBorderRings(const cv::Mat& panel, std::vector<Ri
             const std::vector<cv::Point>& fitPts = corePts.size() >= 8 ? corePts : allPts;
             double cx = 0.0, cy = 0.0, rad = 0.0;
             if (!fitCircleLS(fitPts, cx, cy, rad)) continue;
-            if (rad < 28.0 * g || rad > 120.0 * g) continue;
+            if (rad < 28.0 * g || rad > P::RING_R_MAX * g) continue;
             if (!(cx >= -rad * 1.2 && cx <= W + rad * 1.2 &&
                   cy >= -rad * 1.2 && cy <= H + rad * 1.2)) continue;
             int inTol = 0;
@@ -1420,7 +1532,10 @@ static std::vector<Ring> recoverBorderRings(const cv::Mat& panel, std::vector<Ri
                 bestScore = score; bestCx = cx; bestCy = cy; bestRad = rad;
             }
         }
-        if (hasBest) rings.push_back({bestCx, bestCy, bestRad});
+        if (hasBest) {
+            const double radOuter = ringOuterRadius(core, glow, bestCx, bestCy, bestRad);
+            rings.push_back({bestCx, bestCy, radOuter});
+        }
         else break;
     }
     return rings;
@@ -1428,11 +1543,10 @@ static std::vector<Ring> recoverBorderRings(const cv::Mat& panel, std::vector<Ri
 
 static cv::Mat ringsToRaw(cv::Size size, const std::vector<Ring>& rings, double geom = -1.0) {
     if (rings.empty()) return cv::Mat();
-    const double g = geom > 0.0 ? geom : geomOf(size.width);
-    const int thick = std::max(3, roundInt(P::RING_STROKE * g));
+    (void)geom;
     cv::Mat m = cv::Mat::zeros(size, CV_8UC1);
     for (const auto& r : rings) {
-        cv::circle(m, cv::Point(roundInt(r.cx), roundInt(r.cy)), roundInt(r.r), cv::Scalar(255), thick);
+        drawRingBand(m, r.cx, r.cy, r.r);
     }
     return m;
 }
@@ -2130,7 +2244,11 @@ static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
         int gap_y = std::max(a.y0, b.y0) - std::min(a.y1, b.y1);
         int gap_x = std::max(a.x0, b.x0) - std::min(a.x1, b.x1);
         int x0 = 0, x1 = -1, y0 = 0, y1 = -1;
-        if (gap_y > 0) {
+        if (gap_y > 0 && gap_x > 0) {
+            // 斜对角分离：间隙走廊取两框最近角之间的矩形
+            x0 = std::min(a.x1, b.x1) + 1; x1 = std::max(a.x0, b.x0) - 1;
+            y0 = std::min(a.y1, b.y1) + 1; y1 = std::max(a.y0, b.y0) - 1;
+        } else if (gap_y > 0) {
             x0 = std::max(a.x0, b.x0); x1 = std::min(a.x1, b.x1);
             y0 = std::min(a.y1, b.y1) + 1; y1 = std::max(a.y0, b.y0) - 1;
         } else if (gap_x > 0) {
@@ -2157,7 +2275,10 @@ static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
         int gap_y = std::max(a.y0, b.y0) - std::min(a.y1, b.y1);
         int gap_x = std::max(a.x0, b.x0) - std::min(a.x1, b.x1);
         int x0 = 0, x1 = -1, y0 = 0, y1 = -1;
-        if (gap_y > 0) {
+        if (gap_y > 0 && gap_x > 0) {
+            x0 = std::min(a.x1, b.x1) + 1; x1 = std::max(a.x0, b.x0) - 1;
+            y0 = std::min(a.y1, b.y1) + 1; y1 = std::max(a.y0, b.y0) - 1;
+        } else if (gap_y > 0) {
             x0 = std::max(a.x0, b.x0); x1 = std::min(a.x1, b.x1);
             y0 = std::min(a.y1, b.y1) + 1; y1 = std::max(a.y0, b.y0) - 1;
         } else if (gap_x > 0) {
@@ -2762,6 +2883,15 @@ static std::vector<Spot> rescueSpots(const cv::Mat& dE, const cv::Mat& vecDiff,
         const double rad = std::max(double(P::MIN_RADIUS) * g, double(cr) + P::CIRCLE_MARGIN * g);
         if (cx < 2 || cy < 2 || cx >= W - 2 || cy >= H - 2) continue;
         if (excl.at<uchar>(roundInt(cy), roundInt(cx))) continue;
+        // 找茬游戏不会圈里套圈：新差异圆把已有绿圈整个包进去的候选必是跨圈残差，不能当新差异
+        bool enclosesRing = false;
+        for (const auto& r : rings) {
+            if (std::hypot(cx - r.cx, cy - r.cy) + r.r <= rad + P::EXIST_MARGIN * g) {
+                enclosesRing = true;
+                break;
+            }
+        }
+        if (enclosesRing) continue;
         double coh = 0.0, meanNorm = 0.0;
         if (hasVec && rawpx > 0) {
             double mag = std::sqrt(sumX * sumX + sumY * sumY + sumZ * sumZ) / rawpx;
@@ -2964,7 +3094,7 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
                     }
                 }
             }
-            if (npx > 0 && double(nh) >= P::GHOST_HALO_FRAC * double(npx)) continue;
+            if (npx >= P::GHOST_MIN_HI_PX && double(nh) >= P::GHOST_HALO_FRAC * double(npx)) continue;
             kept.push_back(g);
         }
         groups.swap(kept);
@@ -3022,6 +3152,11 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
                 const double dx = s.cx - ring.cx, dy = s.cy - ring.cy;
                 const double reach = ring.r + P::EXIST_MARGIN * geom;
                 if (dx * dx + dy * dy <= reach * reach) {
+                    s.existing = true;
+                    break;
+                }
+                // 硬约束：画出的圆不得把一个已有绿圈整个套在里面（找茬游戏不可能圈里套圈）
+                if (std::hypot(dx, dy) + ring.r <= s.r + P::EXIST_MARGIN * geom) {
                     s.existing = true;
                     break;
                 }
