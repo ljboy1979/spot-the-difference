@@ -120,7 +120,35 @@ def main():
         if errs:
             failures.append(("kitchen_lv3", errs))
             print("       -> " + "; ".join(errs))
-    total = len(cases) + 1  # 含 kitchen_lv3
+        # 船塘场景：1✓+4? 大徽章，必须按灰度字形判对 ✓/?，且新差异收敛为 4（莲花/茶杯/荷叶缺口/鱼）
+        boat = IOS_DIR / "tools" / "fixtures" / "boat_lv1.jpg"
+        r = sd.detect(str(boat))
+        slots = r["slots"]
+        new = [s for s in r["spots"] if not s["existing"]]
+        errs = []
+        if (slots["total"], slots["check"], slots["question"]) != (5, 1, 4):
+            errs.append(f"slots={slots}")
+        if len(new) != 4 or len(r["spots"]) != 5:
+            errs.append(f"spots={len(r['spots'])} new={len(new)}")
+        ay0, ay1, ax0, ax1 = r["panels"][0]
+        pw, ph = float(ax1 - ax0 + 1), float(ay1 - ay0 + 1)
+        boat_expected = {
+            "lotus": (0.162, 0.084),
+            "cup": (0.554, 0.723),
+            "leaf": (0.206, 0.852),
+            "fish": (0.886, 0.912),
+        }
+        for key, (ex, ey) in boat_expected.items():
+            if not any(abs(s["cx"] / pw - ex) <= TOL_X and abs(s["cy"] / ph - ey) <= TOL_Y for s in new):
+                errs.append(f"未匹配 {key}")
+        status = "PASS" if not errs else "FAIL"
+        print(f"[{status}] boat_lv1: n={len(r['spots'])} ex={len(r['spots']) - len(new)} new={len(new)} "
+              f"slots=({slots['total']},{slots['check']},{slots['question']}) "
+              f"trim={r.get('trimmed', 0)} ms={r.get('ms', 0):.0f}")
+        if errs:
+            failures.append(("boat_lv1", errs))
+            print("       -> " + "; ".join(errs))
+    total = len(cases) + 2  # 含 kitchen_lv3 / boat_lv1
     if failures:
         print(f"\n回归失败 {len(failures)}/{total}")
         return 1

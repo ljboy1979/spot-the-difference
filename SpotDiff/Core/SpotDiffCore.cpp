@@ -131,11 +131,121 @@ struct PanelSplit {
 };
 
 struct SlotBadgeCand {
-    char kind;             // 'G' = 已找到（灰度内部亮度带），'Q' = 待找
+    char kind;             // 'G' = 已找到（灰度字形为 ✓），'Q' = 待找（灰度字形为 ?）
     double cx, cy;
     int x0, y0, w, h, area;
     double fill;
 };
+
+// 统一的灰度槽位字形模板（64x64 归一化圆内）：✓ 与 ?。
+// 仅用于区分已找到/待找，不读取任何彩色通道（与 Python _slot_glyph_templates 同源）。
+struct SlotGlyphTemplates {
+    std::vector<float> chk;
+    std::vector<float> q;
+    std::vector<int> diskIdx;
+};
+
+static const SlotGlyphTemplates& slotGlyphTemplates() {
+    static const SlotGlyphTemplates tpl = []() {
+        const int N = 64;
+        SlotGlyphTemplates t;
+        for (int y = 0; y < N; ++y) {
+            for (int x = 0; x < N; ++x) {
+                double dx = double(x) - 31.5, dy = double(y) - 31.5;
+                if (dx * dx + dy * dy <= 18.5 * 18.5) t.diskIdx.push_back(y * N + x);
+            }
+        }
+        auto buildUnit = [&](const cv::Mat& tplImg) {
+            cv::Mat blurred;
+            cv::GaussianBlur(tplImg, blurred, cv::Size(0, 0), 1.8);
+            std::vector<float> vals;
+            vals.reserve(t.diskIdx.size());
+            double mean = 0.0;
+            for (int idx : t.diskIdx) {
+                float v = blurred.at<float>(idx / N, idx % N);
+                vals.push_back(v);
+                mean += v;
+            }
+            mean /= double(std::max<size_t>(1, vals.size()));
+            double norm = 0.0;
+            for (float& v : vals) { v = float(v - mean); norm += double(v) * double(v); }
+            norm = std::sqrt(std::max(1e-18, norm));
+            for (float& v : vals) v = float(double(v) / norm);
+            return vals;
+        };
+
+        cv::Mat big = cv::Mat::zeros(256, 256, CV_8UC1);
+        cv::line(big, cv::Point(60, 128), cv::Point(108, 180), cv::Scalar(255), 26, cv::LINE_AA);
+        cv::line(big, cv::Point(108, 180), cv::Point(196, 80), cv::Scalar(255), 26, cv::LINE_AA);
+        cv::Rect cr = cv::boundingRect(big > 40);
+        cv::Mat crop = big(cr).clone();
+        cv::Mat resized;
+        cv::resize(crop, resized, cv::Size(34, 27), 0, 0, cv::INTER_AREA);
+        cv::Mat chk = cv::Mat::zeros(N, N, CV_32FC1);
+        resized.convertTo(resized, CV_32FC1, 1.0 / 255.0);
+        resized.copyTo(chk(cv::Rect(15, 20, 34, 27)));
+        t.chk = buildUnit(chk);
+
+        big = cv::Mat::zeros(256, 256, CV_8UC1);
+        cv::putText(big, "?", cv::Point(30, 210), cv::FONT_HERSHEY_SIMPLEX, 5.2, cv::Scalar(255), 18, cv::LINE_AA);
+        cr = cv::boundingRect(big > 40);
+        crop = big(cr).clone();
+        cv::resize(crop, resized, cv::Size(24, 40), 0, 0, cv::INTER_AREA);
+        cv::Mat q = cv::Mat::zeros(N, N, CV_32FC1);
+        resized.convertTo(resized, CV_32FC1, 1.0 / 255.0);
+        resized.copyTo(q(cv::Rect(20, 13, 24, 40)));
+        t.q = buildUnit(q);
+        return t;
+    }();
+    return tpl;
+}
+
+// 仅用灰度字形形状区分 ✓ 与 ?：把圆徽章归一化到 64x64，取高通正亮度字形，
+// 与 ✓ / ? 两个灰度模板做归一化相关，分高者即字形类别。
+static bool slotBadgeIsCheck(const cv::Mat& gray, double cx, double cy, double r) {
+    if (r <= 1.0) return false;
+    const int N = 64;
+    const double half = 1.05 * r;
+    const int x0 = int(std::lround(cx - half));
+    const int y0 = int(std::lround(cy - half));
+    const int s = std::max(4, int(std::lround(2.0 * half)));
+    cv::Mat patch = cv::Mat::zeros(s, s, CV_8UC1);
+    const int xs0 = std::max(0, x0), ys0 = std::max(0, y0);
+    const int xs1 = std::min(gray.cols, x0 + s), ys1 = std::min(gray.rows, y0 + s);
+    if (xs1 > xs0 && ys1 > ys0) {
+        cv::Rect roi(xs0, ys0, xs1 - xs0, ys1 - ys0);
+        gray(roi).copyTo(patch(cv::Rect(xs0 - x0, ys0 - y0, xs1 - xs0, ys1 - ys0)));
+    }
+    cv::Mat small;
+    int interp = (s > N) ? cv::INTER_AREA : cv::INTER_CUBIC;
+    cv::resize(patch, small, cv::Size(N, N), 0, 0, interp);
+    cv::Mat patchF, blurred, d;
+    small.convertTo(patchF, CV_32FC1);
+    cv::GaussianBlur(patchF, blurred, cv::Size(0, 0), 7.0);
+    cv::subtract(patchF, blurred, d);
+    cv::max(d, 0.0, d);
+    const SlotGlyphTemplates& tpl = slotGlyphTemplates();
+    const size_t n = tpl.diskIdx.size();
+    std::vector<double> v(n);
+    double mean = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        int idx = tpl.diskIdx[i];
+        v[i] = d.at<float>(idx / N, idx % N);
+        mean += v[i];
+    }
+    mean /= double(std::max<size_t>(1, n));
+    double norm = 0.0;
+    for (double& x : v) { x -= mean; norm += x * x; }
+    norm = std::sqrt(norm);
+    if (norm < 1e-6) return false;
+    double sc = 0.0, sq = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        double vn = v[i] / norm;
+        sc += vn * double(tpl.chk[i]);
+        sq += vn * double(tpl.q[i]);
+    }
+    return sc > sq;
+}
 
 // 在截图上半区独立搜索所有圆形槽位徽章候选（不再依赖面板起点/固定搜索窗口）。
 // 统一灰度识别：固定宽度后转灰度，Canny 提取圆形外轮廓，按尺寸/长宽比/圆度聚类；
@@ -198,26 +308,7 @@ static std::vector<SlotBadgeCand> slotBadgeCandidates(const cv::Mat& img, double
         }
         if (dup) continue;
         double rr = 0.5 * std::min(c.w, c.h);
-        int x0 = std::max(0, int(std::floor(cx - rr)));
-        int x1 = std::min(normW, int(std::ceil(cx + rr)) + 1);
-        int y0 = std::max(0, int(std::floor(cy - rr)));
-        int y1 = std::min(normH, int(std::ceil(cy + rr)) + 1);
-        char kind = 'Q';
-        if (x1 > x0 && y1 > y0) {
-            double sum = 0.0, lim = (0.8 * rr) * (0.8 * rr);
-            long long cntN = 0;
-            for (int yy = y0; yy < y1; ++yy) {
-                const uchar* gp = gray.ptr<uchar>(yy);
-                for (int xx = x0; xx < x1; ++xx) {
-                    double dx = double(xx) - cx, dy = double(yy) - cy;
-                    if (dx * dx + dy * dy <= lim) { sum += gp[xx]; ++cntN; }
-                }
-            }
-            if (cntN > 0) {
-                double gm = sum / double(cntN);
-                if (gm >= 186.0 && gm <= 206.0) kind = 'G';
-            }
-        }
+        char kind = slotBadgeIsCheck(gray, cx, cy, rr) ? 'G' : 'Q';
         clusters.push_back({c.x, c.y, c.w, c.h, c.area, cx, cy, kind});
     }
     const double sx = double(W) / double(normW), sy = double(top) / double(normH);
@@ -2095,9 +2186,10 @@ static Slots readStatusSlots(const cv::Mat& img, int a0 = 0) {
                  + " s=" + std::to_string(slots.size()) + " row=" + std::to_string(best.size());
         return res;
     }
+    // 无圆形徽章时同样只看灰度字形几何：✓ 宽扁，?（含点）高瘦
     int ck = 0;
     for (size_t idx : best) {
-        if (slots[idx].e >= 186.0 && slots[idx].e <= 206.0) ++ck;
+        if ((slots[idx].x1 - slots[idx].x0) > 1.05 * (slots[idx].y1 - slots[idx].y0)) ++ck;
     }
     res.valid = true;
     res.total = static_cast<int>(best.size());
