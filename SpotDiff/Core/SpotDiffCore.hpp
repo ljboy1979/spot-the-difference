@@ -137,6 +137,7 @@ struct Spot {
     bool small = false;
     bool thin = false;
     bool existing = false;
+    bool noDraw = false;       // 落在画面已有粗红提示圈内：照常计新差异，但只标编号不重复画圈（避免圈套圈）
     bool rescued = false;
     bool edgeSat = false;      // 由细长边缘残差端点外侧拆出的独立小核心
     double score = 0.0;

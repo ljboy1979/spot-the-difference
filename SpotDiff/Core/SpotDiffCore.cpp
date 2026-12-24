@@ -1527,6 +1527,99 @@ static std::vector<Ring> overlayRings(const cv::Mat& panel, double sc = P::RING_
     return out;
 }
 
+// 画面已有的粗红提示圈（如游戏“提示”在上下两幅图上画的红环）。
+// 不是已找出绿圈（顶部 ✓ 不计数），但新红圈不能再画进它里面，否则视觉上仍是圈套圈。
+// 只认高饱和亮红、完整闭环、径向有厚度、圆心内部不实心红填充的粗圆环，避免把红花/红灯笼误当提示圈。
+static std::vector<Ring> redHintRings(const cv::Mat& panel) {
+    std::vector<Ring> out;
+    const int H = panel.rows, W = panel.cols;
+    if (H < 16 || W < 16) return out;
+    const double g = geomOf(W);
+    cv::Mat red8 = cv::Mat::zeros(H, W, CV_8UC1);
+    int nRed = 0;
+    for (int y = 0; y < H; ++y) {
+        const cv::Vec3b* p = panel.ptr<cv::Vec3b>(y);
+        uchar* r = red8.ptr<uchar>(y);
+        for (int x = 0; x < W; ++x) {
+            const int B = p[x][0], G = p[x][1], R = p[x][2];
+            if (R >= 190 && (R - G) >= 110 && (R - B) >= 95 && G <= 90 && B <= 105) {
+                r[x] = 255;
+                ++nRed;
+            }
+        }
+    }
+    if (nRed < 60) return out;
+    cv::Mat blur;
+    cv::GaussianBlur(red8, blur, cv::Size(5, 5), 1.2);
+    std::vector<cv::Vec3f> circles;
+    const int rLo = std::max(10, roundInt(26.0 * g));
+    const int rHi = std::max(rLo + 2, roundInt(190.0 * g));
+    cv::HoughCircles(blur, circles, cv::HOUGH_GRADIENT, 1.2,
+                     std::max(10, int(30.0 * g)), 80, 20, rLo, rHi);
+    if (circles.empty()) return out;
+    const int NA = 120;
+    std::vector<double> ca(NA), sa(NA);
+    for (int k = 0; k < NA; ++k) {
+        const double a = 2.0 * CV_PI * k / NA;
+        ca[k] = std::cos(a);
+        sa[k] = std::sin(a);
+    }
+    struct Cand { double x, y, r, cov; };
+    std::vector<Cand> cand;
+    for (const auto& c : circles) {
+        const double x = c[0], y = c[1], rad = c[2];
+        double bestCov = -1.0, bestRr = 0.0;
+        for (int i = 0; i < 17; ++i) {
+            const double rr0 = rad * 0.80 + rad * 0.40 * (double(i) / 16.0);
+            const double step = std::max(1.0, rr0 * 0.035);
+            int visN = 0, hitN = 0;
+            for (int k = 0; k < NA; ++k) {
+                bool vis = false, hit = false;
+                for (double rr = rr0 * 0.92; rr < rr0 * 1.10; rr += step) {
+                    const int xs = roundInt(x + rr * ca[k]);
+                    const int ys = roundInt(y + rr * sa[k]);
+                    if (xs < 0 || xs >= W || ys < 0 || ys >= H) continue;
+                    vis = true;
+                    if (red8.at<uchar>(ys, xs)) { hit = true; break; }
+                }
+                if (vis) ++visN;
+                if (hit) ++hitN;
+            }
+            if (visN < 60) continue;
+            const double cov = double(hitN) / double(visN);
+            if (cov > bestCov) { bestCov = cov; bestRr = rr0; }
+        }
+        if (bestCov < 0.88) continue;
+        int innerN = 0, innerRed = 0;
+        for (int i = 0; i < 10; ++i) {
+            const double rr = bestRr * 0.25 + bestRr * 0.40 * (double(i) / 9.0);
+            for (int k = 0; k < NA; ++k) {
+                const int xs = roundInt(x + rr * ca[k]);
+                const int ys = roundInt(y + rr * sa[k]);
+                if (xs < 0 || xs >= W || ys < 0 || ys >= H) continue;
+                ++innerN;
+                if (red8.at<uchar>(ys, xs)) ++innerRed;
+            }
+        }
+        if (innerN < 80) continue;
+        if (double(innerRed) / double(innerN) > 0.35) continue;
+        cand.push_back({x, y, bestRr * 1.35, bestCov});
+    }
+    std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) {
+        return a.cov > b.cov;
+    });
+    for (const auto& o : cand) {
+        bool dup = false;
+        for (const auto& p : out) {
+            const double dx = o.x - p.cx, dy = o.y - p.cy;
+            const double lim = 0.4 * std::max(o.r, p.r);
+            if (dx * dx + dy * dy < lim * lim) { dup = true; break; }
+        }
+        if (!dup) out.push_back({o.x, o.y, o.r});
+    }
+    return out;
+}
+
 static std::vector<Ring> mergeRingLists(const std::vector<Ring>& base,
                                         const std::vector<Ring>& extra, double g) {
     std::vector<Ring> out = base;
@@ -2749,6 +2842,7 @@ static cv::Mat drawRings(cv::Mat img, const DetectionResult& result,
     struct C { int x, y, ax, ay; double angle; };
     std::vector<C> ellipses;
     for (const auto& s : drawList) {
+        if (s.noDraw) continue;   // 已在粗红提示圈内的新点只画编号，不重复套一圈
         double ax = s.ax > 0.0 ? s.ax : s.r;
         double ay = s.ay > 0.0 ? s.ay : s.r;
         C eA{int(result.posAx + s.cx), int(result.posAy + s.cy),
@@ -2797,6 +2891,7 @@ static cv::Mat drawBoxes(cv::Mat img, const DetectionResult& result,
     struct R { int x0, y0, x1, y1; };
     std::vector<R> rects;
     for (const auto& s : drawList) {
+        if (s.noDraw) continue;
         for (int which = 0; which < 2; ++which) {
             int px = which == 0 ? result.posAx : result.posBx;
             int py = which == 0 ? result.posAy : result.posBy;
@@ -3235,6 +3330,21 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
     res.info = al.info;
     const double geom = geomOf(al.A.cols);
 
+    // 已有粗红提示圈（上下两幅一般各一个同位置圈）：不参与 ✓ 计数；新点落其内只标编号不重复画圈。
+    std::vector<Ring> hintRings;
+    for (int which = 0; which < 2; ++which) {
+        std::vector<Ring> hr = redHintRings(which == 0 ? al.A : al.B);
+        for (const auto& r : hr) {
+            bool dup = false;
+            for (const auto& h : hintRings) {
+                const double dx = r.cx - h.cx, dy = r.cy - h.cy;
+                const double lim = 0.4 * std::max(r.r, h.r);
+                if (dx * dx + dy * dy < lim * lim) { dup = true; break; }
+            }
+            if (!dup) hintRings.push_back(r);
+        }
+    }
+
     cv::Mat valid;
     if (al.hasValid) {
         valid = al.valid.clone();
@@ -3430,6 +3540,7 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
         s.small = g.small;
         s.thin = g.thin;
         s.existing = false;
+        s.noDraw = false;
         s.rescued = false;
         s.edgeSat = g.edgeSat;
         s.score = 0.0;
@@ -3459,6 +3570,18 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
                 int ovPx = cv::countNonZero(roi);
                 double ovRatio = double(ovPx) / double(roi.cols * roi.rows);
                 s.existing = ovPx >= ga(P::EXIST_MIN_PX, geom) && ovRatio >= P::EXIST_MIN_RATIO;
+            }
+        }
+        if (!s.existing) {
+            for (const auto& hr : hintRings) {
+                // 新红圈落在已有粗红提示圈内，或把提示圈整个套住：只保留编号，不重复画圈（禁止视觉圈套圈）
+                const double dx = s.cx - hr.cx, dy = s.cy - hr.cy;
+                const double reach = hr.r + P::EXIST_MARGIN * geom;
+                if (dx * dx + dy * dy <= reach * reach ||
+                    std::hypot(dx, dy) + hr.r <= s.r + P::EXIST_MARGIN * geom) {
+                    s.noDraw = true;
+                    break;
+                }
             }
         }
     };

@@ -102,13 +102,14 @@ int main(int argc, char** argv) {
     int idx = 0;
     for (const auto& s : r.spots) {
         if (drawAll || !s.existing) {
-            std::printf("  #%2d 中心=(%4.0f,%4.0f) r=%3.0f peakΔE=%5.1f rawpx=%5d%s%s%s%s%s\n",
+            std::printf("  #%2d 中心=(%4.0f,%4.0f) r=%3.0f peakΔE=%5.1f rawpx=%5d%s%s%s%s%s%s\n",
                         idx + 1, s.cx, s.cy, s.r, s.peak, s.rawpx,
                         s.parts > 1 ? ("  (合并" + std::to_string(s.parts) + "块)").c_str() : "",
                         s.subtle ? "  [弱阈值检出]" : "",
                         s.small ? "  [小特征]" : "",
                         s.thin ? "  [细线]" : "",
-                        s.existing ? "  [已圈出]" : "  [新]");
+                        s.existing ? "  [已圈出]" : "  [新]",
+                        s.noDraw ? "  [提示圈内仅编号]" : "");
         } else {
             std::printf("   -  中心=(%4.0f,%4.0f) r=%3.0f peakΔE=%5.1f rawpx=%5d  [已圈出]\n",
                         s.cx, s.cy, s.r, s.peak, s.rawpx);
