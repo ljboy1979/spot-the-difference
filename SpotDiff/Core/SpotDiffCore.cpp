@@ -3253,24 +3253,42 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
             std::vector<Ring> rings = overlayRings(panel);
             bool paleActive = false;
             // 槽位闭环①：顶部 ✓ 数大于识别环数时，先边界残缺弧恢复，再多尺度回退
-            if (slotsEarly.valid && slotsEarly.check > int(rings.size())) {
-                const int target = std::min(48, slotsEarly.check);
+            const int target = (slotsEarly.valid && slotsEarly.check > 0) ? std::min(48, slotsEarly.check) : 0;
+            if (target > 0) {
                 const size_t before = rings.size();
-                rings = recoverBorderRings(panel, rings, target, geom, true);
                 if (int(rings.size()) < target) {
-                    rings = recoverBorderRings(panel, rings, target, geom, false);
+                    rings = recoverBorderRings(panel, rings, target, geom, true);
+                    if (int(rings.size()) < target) {
+                        rings = recoverBorderRings(panel, rings, target, geom, false);
+                    }
+                    ringsRecovered += int(rings.size() - before);
+                    if (int(rings.size()) < target) {
+                        rings = mergeRingLists(rings, overlayRings(panel, P::RING_SCALE_FALLBACK), geom);
+                    }
                 }
-                ringsRecovered += int(rings.size() - before);
-                if (int(rings.size()) < target) {
-                    rings = mergeRingLists(rings, overlayRings(panel, P::RING_SCALE_FALLBACK), geom);
-                }
-                // 严格白芯/高饱和绿晕掩膜在浅底场景会大片漏圈：仅当缺口很大且淡色兜底结果数量合理时切换淡色掩膜
-                if (int(rings.size()) < target && int(rings.size()) * 4 <= target * 3) {
-                    std::vector<Ring> paleRings = overlayRings(panel, P::RING_SCALE, true);
-                    const int cap = std::max(roundInt(target * 1.6), target + 6);
-                    if (int(paleRings.size()) >= int(rings.size()) + 3 && int(paleRings.size()) <= cap) {
-                        ringsRecovered += std::max(0, int(paleRings.size()) - int(rings.size()));
-                        rings = paleRings;
+                // 槽位 ✓ 数就是画面里已圈出差异的总数：先按严格白芯/绿晕掩膜取最可信的 target 个。
+                // 有些关卡原画圈是“实心亮绿带 + 细浅边”，没有粗白芯，严格掩膜会漏真圈、留下白衣类圆误检。
+                // 用淡色掩膜对严格 top-target 做统一绿带质量复核；若不像完整绿环则改用淡色候选，谁绿带质量高用谁。
+                std::vector<Ring> strictRanked = rankRings(panel, rings, false);
+                if (int(strictRanked.size()) > target) strictRanked.resize(target);
+                cv::Mat pCore, pGlow;
+                ringMasks(panel, pCore, pGlow, true);
+                auto paleBandScore = [&](const Ring& t) {
+                    return ringBandGlow(pGlow, t.cx, t.cy, t.r) +
+                           0.4 * ringBandCore(pCore, t.cx, t.cy, t.r);
+                };
+                double strictQ = 0.0;
+                for (const auto& t : strictRanked) strictQ += paleBandScore(t);
+                if (!strictRanked.empty()) strictQ /= double(strictRanked.size());
+                if (int(strictRanked.size()) < target || strictQ < 0.95) {
+                    std::vector<Ring> paleRanked = rankRings(panel, overlayRings(panel, P::RING_SCALE, true), true);
+                    if (int(paleRanked.size()) > target) paleRanked.resize(target);
+                    double paleQ = 0.0;
+                    for (const auto& t : paleRanked) paleQ += paleBandScore(t);
+                    if (!paleRanked.empty()) paleQ /= double(paleRanked.size());
+                    const int need = std::min(target, std::max(1, int(strictRanked.size())));
+                    if (int(paleRanked.size()) >= need && paleQ > strictQ * 1.05) {
+                        rings = paleRanked;
                         paleActive = true;
                     }
                 }
