@@ -1529,7 +1529,7 @@ static std::vector<Ring> overlayRings(const cv::Mat& panel, double sc = P::RING_
 
 // 画面已有的粗红提示圈（如游戏“提示”在上下两幅图上画的红环）。
 // 不是已找出绿圈（顶部 ✓ 不计数），但新红圈不能再画进它里面，否则视觉上仍是圈套圈。
-// 只认高饱和亮红、完整闭环、径向有厚度、圆心内部不实心红填充的粗圆环，避免把红花/红灯笼误当提示圈。
+// 用亮红连通域 + 环形几何验证，不用 HoughCircles（避免明显拖慢单张检测）。
 static std::vector<Ring> redHintRings(const cv::Mat& panel) {
     std::vector<Ring> out;
     const int H = panel.rows, W = panel.cols;
@@ -1549,61 +1549,80 @@ static std::vector<Ring> redHintRings(const cv::Mat& panel) {
         }
     }
     if (nRed < 60) return out;
-    cv::Mat blur;
-    cv::GaussianBlur(red8, blur, cv::Size(5, 5), 1.2);
-    std::vector<cv::Vec3f> circles;
-    const int rLo = std::max(10, roundInt(26.0 * g));
-    const int rHi = std::max(rLo + 2, roundInt(190.0 * g));
-    cv::HoughCircles(blur, circles, cv::HOUGH_GRADIENT, 1.2,
-                     std::max(10, int(30.0 * g)), 80, 20, rLo, rHi);
-    if (circles.empty()) return out;
-    const int NA = 120;
-    std::vector<double> ca(NA), sa(NA);
-    for (int k = 0; k < NA; ++k) {
-        const double a = 2.0 * CV_PI * k / NA;
-        ca[k] = std::cos(a);
-        sa[k] = std::sin(a);
-    }
+    cv::Mat labels, stats, centroids;
+    const int n = cv::connectedComponentsWithStats(red8, labels, stats, centroids, 8, CV_32S);
+    const int minArea = std::max(60, roundInt(300.0 * g * g));
+    const int angBins = 72;
     struct Cand { double x, y, r, cov; };
     std::vector<Cand> cand;
-    for (const auto& c : circles) {
-        const double x = c[0], y = c[1], rad = c[2];
-        double bestCov = -1.0, bestRr = 0.0;
-        for (int i = 0; i < 17; ++i) {
-            const double rr0 = rad * 0.80 + rad * 0.40 * (double(i) / 16.0);
-            const double step = std::max(1.0, rr0 * 0.035);
-            int visN = 0, hitN = 0;
-            for (int k = 0; k < NA; ++k) {
-                bool vis = false, hit = false;
-                for (double rr = rr0 * 0.92; rr < rr0 * 1.10; rr += step) {
-                    const int xs = roundInt(x + rr * ca[k]);
-                    const int ys = roundInt(y + rr * sa[k]);
-                    if (xs < 0 || xs >= W || ys < 0 || ys >= H) continue;
-                    vis = true;
-                    if (red8.at<uchar>(ys, xs)) { hit = true; break; }
+    for (int i = 1; i < n; ++i) {
+        const int area = stats.at<int>(i, cv::CC_STAT_AREA);
+        if (area < minArea) continue;
+        const int x = stats.at<int>(i, cv::CC_STAT_LEFT);
+        const int y = stats.at<int>(i, cv::CC_STAT_TOP);
+        const int w = stats.at<int>(i, cv::CC_STAT_WIDTH);
+        const int h = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+        if (std::min(w, h) < 2.0 * P::RING_R_MIN * g * 0.7 ||
+            std::max(w, h) > 2.0 * P::RING_R_MAX * g * 1.3) continue;
+        const double aspect = double(w) / double(std::max(1, h));
+        if (aspect < 0.65 || aspect > 1.55) continue;
+        const double fill = double(area) / double(std::max(1, w * h));
+        if (fill < 0.12 || fill > 0.55) continue;
+        const double cx = double(x) + 0.5 * double(w);
+        const double cy = double(y) + 0.5 * double(h);
+        std::vector<double> rads;
+        rads.reserve(area);
+        double sumR = 0.0;
+        std::vector<uchar> angHit(angBins, 0);
+        for (int yy = y; yy < y + h; ++yy) {
+            const int* lp = labels.ptr<int>(yy);
+            for (int xx = x; xx < x + w; ++xx) {
+                if (lp[xx] != i) continue;
+                const double dx = double(xx) + 0.5 - cx;
+                const double dy = double(yy) + 0.5 - cy;
+                const double rr = std::hypot(dx, dy);
+                rads.push_back(rr);
+                sumR += rr;
+                int bin = int((std::atan2(dy, dx) + CV_PI) / (2.0 * CV_PI) * angBins) % angBins;
+                if (bin < 0) bin += angBins;
+                angHit[bin] = 1;
+            }
+        }
+        if (rads.empty()) continue;
+        const double rmean = sumR / double(rads.size());
+        if (rmean < P::RING_R_MIN * g * 0.9 || rmean > P::RING_R_MAX * g * 1.1) continue;
+        std::sort(rads.begin(), rads.end());
+        auto pct = [&](double q) {
+            const double idx = q * double(rads.size() - 1);
+            const size_t i0 = size_t(idx), i1 = std::min(rads.size() - 1, i0 + 1);
+            return rads[i0] + (rads[i1] - rads[i0]) * (idx - double(i0));
+        };
+        const double rspan = pct(0.95) - pct(0.05);
+        if (rspan < 8.0 * g || rspan > 0.45 * rmean) continue;
+        int covN = 0;
+        for (uchar v : angHit) covN += v ? 1 : 0;
+        const double cov = double(covN) / double(angBins);
+        if (cov < 0.88) continue;
+        // 圆心内部不能是实心红填充（圆环里允许有少量红领带等红色物体）
+        const double ir = rmean * 0.55;
+        const int x0 = std::max(0, int(std::floor(cx - ir)));
+        const int x1 = std::min(W - 1, int(std::ceil(cx + ir)));
+        const int y0 = std::max(0, int(std::floor(cy - ir)));
+        const int y1 = std::min(H - 1, int(std::ceil(cy + ir)));
+        int nIn = 0, nInRed = 0;
+        for (int yy = y0; yy <= y1; ++yy) {
+            const uchar* rr = red8.ptr<uchar>(yy);
+            for (int xx = x0; xx <= x1; ++xx) {
+                const double dx = double(xx) + 0.5 - cx;
+                const double dy = double(yy) + 0.5 - cy;
+                if (dx * dx + dy * dy <= ir * ir) {
+                    ++nIn;
+                    if (rr[xx]) ++nInRed;
                 }
-                if (vis) ++visN;
-                if (hit) ++hitN;
-            }
-            if (visN < 60) continue;
-            const double cov = double(hitN) / double(visN);
-            if (cov > bestCov) { bestCov = cov; bestRr = rr0; }
-        }
-        if (bestCov < 0.88) continue;
-        int innerN = 0, innerRed = 0;
-        for (int i = 0; i < 10; ++i) {
-            const double rr = bestRr * 0.25 + bestRr * 0.40 * (double(i) / 9.0);
-            for (int k = 0; k < NA; ++k) {
-                const int xs = roundInt(x + rr * ca[k]);
-                const int ys = roundInt(y + rr * sa[k]);
-                if (xs < 0 || xs >= W || ys < 0 || ys >= H) continue;
-                ++innerN;
-                if (red8.at<uchar>(ys, xs)) ++innerRed;
             }
         }
-        if (innerN < 80) continue;
-        if (double(innerRed) / double(innerN) > 0.35) continue;
-        cand.push_back({x, y, bestRr * 1.35, bestCov});
+        if (nIn < 80 || double(nInRed) / double(nIn) > 0.35) continue;
+        cand.push_back({cx, cy, pct(0.98) * 1.03, cov});
     }
     std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) {
         return a.cov > b.cov;
