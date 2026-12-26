@@ -2302,6 +2302,24 @@ static std::vector<Blob> smoothColorCandidates(const cv::Mat& Aa, const cv::Mat&
 
 // ---------------- 5. merge blobs ----------------
 
+// 紧贴面板左右/上下边缘、沿边缘延伸很长但很薄的块：通常是系统音量 HUD/侧边黑条等
+// 只出现在单幅画面上的外部遮挡，不是找茬差异。直接剔除，避免它和旁边真实差异合并后
+// 把真实差异一起拖成“已圈出/超大块”。与 Python _is_border_overlay_strip 同源。
+static bool isBorderOverlayStrip(const Blob& b, int W, int H, double geom) {
+    const int w = b.x1 - b.x0 + 1;
+    const int h = b.y1 - b.y0 + 1;
+    const double edge = 4.0 * geom;
+    const double thinSide = 18.0 * geom;
+    const double longFrac = 0.22;
+    if ((b.x0 <= edge || b.x1 >= W - 1.0 - edge) &&
+        w <= thinSide && h >= longFrac * H)
+        return true;
+    if ((b.y0 <= edge || b.y1 >= H - 1.0 - edge) &&
+        h <= thinSide && w >= longFrac * W)
+        return true;
+    return false;
+}
+
 static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
                                      const cv::Mat& edgeMask,
                                      const cv::Mat& dE,
@@ -3452,6 +3470,14 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
     {
         std::vector<Blob> smoothBlobs = smoothColorCandidates(al.A, al.B, dE, valid, validStat, geom, blobs);
         blobs.insert(blobs.end(), smoothBlobs.begin(), smoothBlobs.end());
+    }
+    {
+        std::vector<Blob> kept;
+        kept.reserve(blobs.size());
+        for (const auto& b : blobs) {
+            if (!isBorderOverlayStrip(b, al.A.cols, al.A.rows, geom)) kept.push_back(b);
+        }
+        blobs.swap(kept);
     }
 
     cv::Mat edgeMap = cv::Mat::zeros(al.A.size(), CV_8UC1);
