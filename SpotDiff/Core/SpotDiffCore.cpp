@@ -313,11 +313,11 @@ static bool slotBadgeIsCheck(const cv::Mat& gray, double cx, double cy, double r
     return sc > sq;
 }
 
-// 在截图上部的标题/状态栏内搜索圆形槽位徽章候选：一整排等距圆，圆内是 ✓ 或 ?。
-// 传入面板起点 a0 时只保留 a0 以上（含少量余量）的候选，彻底排除下方场景里的圆形装饰干扰。
+// 在截图上半区搜索圆形槽位徽章候选：一整排等距同尺寸圆，圆内是 ✓ 或 ?。
+// 独立于面板起点搜索，不能按 a0 截断：面板切分一旦误判到标题栏内部，截断会把真正的徽章行裁掉。
 // 统一灰度识别：固定宽度后转灰度，Canny 提取圆形外轮廓，按尺寸/长宽比/圆度聚类；
 // 不再按绿/灰/浅底颜色分三套掩膜。✓/待找只用灰度内部均值区分（不读彩色通道）。
-static std::vector<SlotBadgeCand> slotBadgeCandidates(const cv::Mat& img, double& sc, int a0 = -1) {
+static std::vector<SlotBadgeCand> slotBadgeCandidates(const cv::Mat& img, double& sc, int /*a0*/ = -1) {
     std::vector<SlotBadgeCand> out;
     const int H = img.rows, W = img.cols;
     sc = std::max(0.35, std::min(8.0, double(W) / 1279.0));
@@ -381,7 +381,6 @@ static std::vector<SlotBadgeCand> slotBadgeCandidates(const cv::Mat& img, double
     const double sx = double(W) / double(normW), sy = double(top) / double(normH);
     for (const auto& c : clusters) {
         const double coy = c.cy * sy;
-        if (a0 > 0 && coy > double(a0) + 24.0 * sc) continue;
         int x0 = int(std::lround(c.x * sx));
         int y0 = int(std::lround(c.y * sy));
         int w = std::max(1, int(std::lround(c.w * sx)));
@@ -395,7 +394,7 @@ static std::vector<SlotBadgeCand> slotBadgeCandidates(const cv::Mat& img, double
 
 // Canny 圆轮廓在强压缩/模糊截图上容易断裂时的兜底：灰度 Hough 圆检测找槽位圆行。
 // 同样只看灰度形状，不按颜色区分；坐标换算回原图。与 Python _hough_slot_badge_candidates 同源。
-static std::vector<SlotBadgeCand> houghSlotBadgeCandidates(const cv::Mat& img, int a0 = 0) {
+static std::vector<SlotBadgeCand> houghSlotBadgeCandidates(const cv::Mat& img, int /*a0*/ = 0) {
     std::vector<SlotBadgeCand> out;
     const int H = img.rows, W = img.cols;
     const double sc = std::max(0.35, std::min(8.0, double(W) / 1279.0));
@@ -423,8 +422,6 @@ static std::vector<SlotBadgeCand> houghSlotBadgeCandidates(const cv::Mat& img, i
     const double kPi = 3.14159265358979323846;
     for (const auto& cc : circles) {
         const double cx = cc[0], cy = cc[1], r = cc[2];
-        // 面板起点以上是状态栏/标题区，优先只保留这一带，避免把场景里的圆形装饰当槽位
-        if (a0 > 0 && cy * sy > a0 + 20.0 * sc) continue;
         char kind = slotBadgeIsCheck(gray, cx, cy, r) ? 'G' : 'Q';
         int x0 = int(std::lround((cx - r) * sx));
         int y0 = int(std::lround((cy - r) * sy));
@@ -530,6 +527,11 @@ static bool statusBadgeBottom(const cv::Mat& img, int& outBottom) {
     double sc = 1.0;
     std::vector<SlotBadgeCand> cands = slotBadgeCandidates(img, sc);
     std::vector<SlotBadgeCand> row = pickBadgeRow(cands, sc);
+    if (row.size() < 3) {
+        std::vector<SlotBadgeCand> hcands = houghSlotBadgeCandidates(img);
+        std::vector<SlotBadgeCand> hrow = pickBadgeRow(hcands, sc);
+        if (hrow.size() >= 3) row = hrow;
+    }
     if (row.size() < 3) return false;
     int mx = -1;
     for (const auto& c : row) mx = std::max(mx, c.y0 + c.h);
@@ -2776,13 +2778,13 @@ static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
 
 // ---------------- 6. status slots ----------------
 
-static Slots readStatusSlots(const cv::Mat& img, int a0 = 0) {
+static Slots readStatusSlots(const cv::Mat& img, int /*a0*/ = 0) {
     Slots res;
     double sc = 1.0;
-    std::vector<SlotBadgeCand> cands = slotBadgeCandidates(img, sc, a0);
+    std::vector<SlotBadgeCand> cands = slotBadgeCandidates(img, sc);
     std::vector<SlotBadgeCand> row = pickBadgeRow(cands, sc);
     if (row.size() < 4) {
-        std::vector<SlotBadgeCand> hcands = houghSlotBadgeCandidates(img, a0);
+        std::vector<SlotBadgeCand> hcands = houghSlotBadgeCandidates(img);
         std::vector<SlotBadgeCand> hrow = pickBadgeRow(hcands, sc);
         if (hrow.size() >= 3 && (row.size() < 3 || hrow.size() > row.size())) row = hrow;
     }
