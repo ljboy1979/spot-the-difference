@@ -390,6 +390,50 @@ static std::vector<SlotBadgeCand> slotBadgeCandidates(const cv::Mat& img, double
     return out;
 }
 
+// Canny 圆轮廓在强压缩/模糊截图上容易断裂时的兜底：灰度 Hough 圆检测找槽位圆行。
+// 同样只看灰度形状，不按颜色区分；坐标换算回原图。与 Python _hough_slot_badge_candidates 同源。
+static std::vector<SlotBadgeCand> houghSlotBadgeCandidates(const cv::Mat& img, int a0 = 0) {
+    std::vector<SlotBadgeCand> out;
+    const int H = img.rows, W = img.cols;
+    const double sc = std::max(0.35, std::min(8.0, double(W) / 1279.0));
+    if (H < 60 || W < 60) return out;
+    const int top = std::min(H, std::max(60, int(std::lround(H * 0.50))));
+    const int normW = 1279;
+    const int normH = std::max(1, int(std::lround(double(top) * normW / double(W))));
+    cv::Mat roi = img.rowRange(0, top);
+    cv::Mat roiNorm;
+    if (W != normW || top != normH) {
+        int interp = (W > normW) ? cv::INTER_AREA : cv::INTER_CUBIC;
+        cv::resize(roi, roiNorm, cv::Size(normW, normH), 0, 0, interp);
+    } else {
+        roiNorm = roi;
+    }
+    cv::Mat gray;
+    if (roiNorm.channels() == 3) cv::cvtColor(roiNorm, gray, cv::COLOR_BGR2GRAY);
+    else if (roiNorm.channels() == 4) cv::cvtColor(roiNorm, gray, cv::COLOR_BGRA2GRAY);
+    else gray = roiNorm;
+    cv::Mat blur;
+    cv::GaussianBlur(gray, blur, cv::Size(5, 5), 1.2);
+    std::vector<cv::Vec3f> circles;
+    cv::HoughCircles(blur, circles, cv::HOUGH_GRADIENT, 1.2, 36, 80, 30, 28, 46);
+    const double sx = double(W) / double(normW), sy = double(top) / double(normH);
+    const double kPi = 3.14159265358979323846;
+    for (const auto& cc : circles) {
+        const double cx = cc[0], cy = cc[1], r = cc[2];
+        // 面板起点以上是状态栏/标题区，优先只保留这一带，避免把场景里的圆形装饰当槽位
+        if (a0 > 0 && cy * sy > a0 + 20.0 * sc) continue;
+        char kind = slotBadgeIsCheck(gray, cx, cy, r) ? 'G' : 'Q';
+        int x0 = int(std::lround((cx - r) * sx));
+        int y0 = int(std::lround((cy - r) * sy));
+        int w = std::max(1, int(std::lround(2.0 * r * sx)));
+        int h = std::max(1, int(std::lround(2.0 * r * sy)));
+        double area = kPi * r * r * sx * sy;
+        out.push_back({kind, cx * sx, cy * sy, x0, y0, w, h,
+                       std::max(1, int(std::lround(area))), float(kPi / 4.0)});
+    }
+    return out;
+}
+
 // 从候选圆中挑出“同一横排”的一行（间距变异系数<=0.18，数量多、间距规整、位置更靠上优先）
 static std::vector<SlotBadgeCand> pickBadgeRow(const std::vector<SlotBadgeCand>& cands, double sc) {
     std::vector<SlotBadgeCand> best;
@@ -2681,11 +2725,15 @@ static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
 // ---------------- 6. status slots ----------------
 
 static Slots readStatusSlots(const cv::Mat& img, int a0 = 0) {
-    (void)a0;
     Slots res;
     double sc = 1.0;
     std::vector<SlotBadgeCand> cands = slotBadgeCandidates(img, sc);
     std::vector<SlotBadgeCand> row = pickBadgeRow(cands, sc);
+    if (row.size() < 3) {
+        std::vector<SlotBadgeCand> hcands = houghSlotBadgeCandidates(img, a0);
+        std::vector<SlotBadgeCand> hrow = pickBadgeRow(hcands, sc);
+        if (hrow.size() >= 3) row = hrow;
+    }
     if (row.size() >= 3) {
         int ck = 0;
         double meanY = 0.0;
