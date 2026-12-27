@@ -313,10 +313,11 @@ static bool slotBadgeIsCheck(const cv::Mat& gray, double cx, double cy, double r
     return sc > sq;
 }
 
-// 在截图上半区独立搜索所有圆形槽位徽章候选（不再依赖面板起点/固定搜索窗口）。
+// 在截图上部的标题/状态栏内搜索圆形槽位徽章候选：一整排等距圆，圆内是 ✓ 或 ?。
+// 传入面板起点 a0 时只保留 a0 以上（含少量余量）的候选，彻底排除下方场景里的圆形装饰干扰。
 // 统一灰度识别：固定宽度后转灰度，Canny 提取圆形外轮廓，按尺寸/长宽比/圆度聚类；
 // 不再按绿/灰/浅底颜色分三套掩膜。✓/待找只用灰度内部均值区分（不读彩色通道）。
-static std::vector<SlotBadgeCand> slotBadgeCandidates(const cv::Mat& img, double& sc) {
+static std::vector<SlotBadgeCand> slotBadgeCandidates(const cv::Mat& img, double& sc, int a0 = -1) {
     std::vector<SlotBadgeCand> out;
     const int H = img.rows, W = img.cols;
     sc = std::max(0.35, std::min(8.0, double(W) / 1279.0));
@@ -379,13 +380,15 @@ static std::vector<SlotBadgeCand> slotBadgeCandidates(const cv::Mat& img, double
     }
     const double sx = double(W) / double(normW), sy = double(top) / double(normH);
     for (const auto& c : clusters) {
+        const double coy = c.cy * sy;
+        if (a0 > 0 && coy > double(a0) + 24.0 * sc) continue;
         int x0 = int(std::lround(c.x * sx));
         int y0 = int(std::lround(c.y * sy));
         int w = std::max(1, int(std::lround(c.w * sx)));
         int h = std::max(1, int(std::lround(c.h * sy)));
         int area = std::max(1, int(std::lround(c.area * sx * sy)));
         double fill = double(c.area) / double(std::max(1, c.w * c.h));
-        out.push_back({c.kind, c.cx * sx, c.cy * sy, x0, y0, w, h, area, fill});
+        out.push_back({c.kind, c.cx * sx, coy, x0, y0, w, h, area, fill});
     }
     return out;
 }
@@ -2364,6 +2367,55 @@ static bool isBorderOverlayStrip(const Blob& b, int W, int H, double geom) {
     return false;
 }
 
+// 紧贴画面边缘的半透明浅色叠加层（如游戏/录屏角落的文字水印）：
+// 与真实找茬差异不同，它只是把原图提亮并染上一层同色相亮色，
+// 变化像素几乎全为亮度上升、色相偏移极小，且笔画导致 bbox 填充率很低。
+// 与 Python _is_border_translucent_overlay 同源。
+static bool isBorderTranslucentOverlay(const cv::Mat& A, const cv::Mat& B,
+                                       int bx0, int by0, int bx1, int by1,
+                                       int rawpx, double geom) {
+    const int W = A.cols, H = A.rows;
+    const int x0 = std::max(0, bx0), y0 = std::max(0, by0);
+    const int x1 = std::min(W - 1, bx1), y1 = std::min(H - 1, by1);
+    if (x1 <= x0 || y1 <= y0) return false;
+    const int edge = std::min(std::min(x0, y0), std::min(W - 1 - x1, H - 1 - y1));
+    if (edge > 32.0 * geom) return false;
+    const int bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+    const double area = double(bw) * double(bh);
+    if (area < 2500.0 * geom * geom) return false;
+    const double fill = double(rawpx) / std::max(1.0, area);
+    if (fill > 0.38) return false;
+    cv::Rect roi(x0, y0, bw, bh);
+    cv::Mat ha, hb;
+    cv::cvtColor(A(roi), ha, cv::COLOR_BGR2HSV);
+    cv::cvtColor(B(roi), hb, cv::COLOR_BGR2HSV);
+    long long nPix = 0, nUp = 0;
+    double sumDh = 0.0;
+    for (int y = 0; y < bh; ++y) {
+        const cv::Vec3b* ap = A.ptr<cv::Vec3b>(y0 + y);
+        const cv::Vec3b* bp = B.ptr<cv::Vec3b>(y0 + y);
+        const cv::Vec3b* hpA = ha.ptr<cv::Vec3b>(y);
+        const cv::Vec3b* hpB = hb.ptr<cv::Vec3b>(y);
+        for (int x = 0; x < bw; ++x) {
+            const cv::Vec3b& av = ap[x0 + x];
+            const cv::Vec3b& bv = bp[x0 + x];
+            int dmax = 0;
+            for (int ch = 0; ch < 3; ++ch) dmax = std::max(dmax, std::abs(int(bv[ch]) - int(av[ch])));
+            if (dmax <= 40) continue;
+            const double la = 0.114 * av[0] + 0.587 * av[1] + 0.299 * av[2];
+            const double lb = 0.114 * bv[0] + 0.587 * bv[1] + 0.299 * bv[2];
+            if (lb > la + 8.0) ++nUp;
+            int dh = std::abs(int(hpA[x].val[0]) - int(hpB[x].val[0]));
+            if (dh > 90) dh = 180 - dh;
+            sumDh += double(dh);
+            ++nPix;
+        }
+    }
+    if (nPix < std::max<long long>(60, (long long)std::lround(80.0 * geom * geom))) return false;
+    if (double(nUp) / double(nPix) < 0.88) return false;
+    return (sumDh / double(nPix)) <= 9.0;
+}
+
 static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
                                      const cv::Mat& edgeMask,
                                      const cv::Mat& dE,
@@ -2727,12 +2779,12 @@ static std::vector<Group> mergeBlobs(const std::vector<Blob>& blobs,
 static Slots readStatusSlots(const cv::Mat& img, int a0 = 0) {
     Slots res;
     double sc = 1.0;
-    std::vector<SlotBadgeCand> cands = slotBadgeCandidates(img, sc);
+    std::vector<SlotBadgeCand> cands = slotBadgeCandidates(img, sc, a0);
     std::vector<SlotBadgeCand> row = pickBadgeRow(cands, sc);
-    if (row.size() < 3) {
+    if (row.size() < 4) {
         std::vector<SlotBadgeCand> hcands = houghSlotBadgeCandidates(img, a0);
         std::vector<SlotBadgeCand> hrow = pickBadgeRow(hcands, sc);
-        if (hrow.size() >= 3) row = hrow;
+        if (hrow.size() >= 3 && (row.size() < 3 || hrow.size() > row.size())) row = hrow;
     }
     if (row.size() >= 3) {
         int ck = 0;
@@ -3523,7 +3575,10 @@ DetectionResult detect(const cv::Mat& bgr, bool useOverlayMask) {
         std::vector<Blob> kept;
         kept.reserve(blobs.size());
         for (const auto& b : blobs) {
-            if (!isBorderOverlayStrip(b, al.A.cols, al.A.rows, geom)) kept.push_back(b);
+            if (isBorderOverlayStrip(b, al.A.cols, al.A.rows, geom)) continue;
+            // 贴边半透明浅色水印/叠加层不是找茬差异：在合并前剔除，避免它把邻近真实差异/绿圈粘成一大块
+            if (isBorderTranslucentOverlay(al.A, al.B, b.x0, b.y0, b.x1, b.y1, b.rawpx, geom)) continue;
+            kept.push_back(b);
         }
         blobs.swap(kept);
     }
