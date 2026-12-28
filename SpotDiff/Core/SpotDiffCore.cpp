@@ -1880,23 +1880,57 @@ static std::vector<Ring> mergeRingLists(const std::vector<Ring>& base,
     return out;
 }
 
-// 按径向绿晕带覆盖率 + 带内白芯覆盖率给环检测结果排序，并抑制同一真圈派生的错位假圈。
-// 绿带权重高于白芯（浅色墙/白边假圆白芯强但绿晕弱）；圆心被更强圈吞没/紧邻（<0.75 倍大圈半径）的候选必是同一圈的错位/内嵌拟合，找茬游戏不会圈里套圈。
+// 按白芯圆环模板匹配质量 × 圆周半径给环检测结果排序，并选出互不重叠的真圈。
+// 找茬绿圈是完整粗圆环：真圈模板响应高且半径大，背景白边/卷轴/衣纹上的碎片假圆响应低或偏小；
+// 同一真圈派生的错位/内嵌/相邻假圈与它重叠，按“圆圈不允许重叠/套圈”剔除。
+// 仅按径向绿晕覆盖率排序会让浅色卷轴/地面上的假圆压过粉底/紫底上的真圈，漏真圈后圈内差异会被画红圈成套中套。
 static std::vector<Ring> rankRings(const cv::Mat& panel, const std::vector<Ring>& rings,
                                    bool paleMode = false) {
     if (rings.empty()) return {};
     const int H = panel.rows, W = panel.cols;
     cv::Mat core, glow;
     ringMasks(panel, core, glow, paleMode);
-    struct ScoredRing { double key; int vis; Ring r; };
+    const double sc = P::RING_SCALE;
+    const double g = geomOf(W);
+    cv::Mat coreF;
+    core.convertTo(coreF, CV_32F);
+    cv::Mat cs;
+    cv::resize(coreF, cs, cv::Size(), sc, sc, cv::INTER_AREA);
+    const int pad0 = roundInt((P::RING_R_MAX + P::RING_PAD_EXTRA) * g * sc) + 16;
+    cv::Mat csp;
+    cv::copyMakeBorder(cs, csp, pad0, pad0, pad0, pad0, cv::BORDER_CONSTANT, cv::Scalar(0));
+    auto tplScore = [&](double cx, double cy, double rad) {
+        double best = 0.0;
+        const int x = roundInt(cx * sc) + pad0;
+        const int y = roundInt(cy * sc) + pad0;
+        const int rHi = roundInt(rad * sc) + 2;
+        const int rLo = std::max(8, roundInt(rad * sc) - 8);
+        for (int rs = rLo; rs <= rHi; ++rs) {
+            const cv::Mat& tpl = ringTemplate(rs);
+            const int R = tpl.rows;
+            const int half = R / 2 + 4;
+            const int x0 = x - half, y0 = y - half, x1 = x + half + 1, y1 = y + half + 1;
+            if (x0 < 0 || y0 < 0 || x1 > csp.cols || y1 > csp.rows) continue;
+            cv::Mat roi = csp(cv::Rect(x0, y0, x1 - x0, y1 - y0));
+            cv::Mat res;
+            cv::matchTemplate(roi, tpl, res, cv::TM_CCORR_NORMED);
+            if (res.rows < 3 || res.cols < 3) continue;
+            const int cyi = res.rows / 2, cxi = res.cols / 2;
+            for (int dy = -1; dy <= 1; ++dy) {
+                const float* row = res.ptr<float>(cyi + dy);
+                for (int dx = -1; dx <= 1; ++dx) best = std::max(best, double(row[cxi + dx]));
+            }
+        }
+        return best;
+    };
+    struct ScoredRing { double key; int vis; double s; Ring r; };
     std::vector<ScoredRing> scored;
     scored.reserve(rings.size());
     for (const auto& r : rings) {
         if (!(r.cx >= 0.0 && r.cx <= W - 1.0 && r.cy >= 0.0 && r.cy <= H - 1.0)) continue;
         RingCover cv = ringCover(core, glow, r.cx, r.cy, r.r);
-        const double gb = ringBandGlow(glow, r.cx, r.cy, r.r);
-        const double cb = ringBandCore(core, r.cx, r.cy, r.r);
-        scored.push_back({ gb + 0.4 * cb, cv.vis, r });
+        const double s = tplScore(r.cx, r.cy, r.r);
+        scored.push_back({ s * r.r, cv.vis, s, r });
     }
     std::stable_sort(scored.begin(), scored.end(), [](const ScoredRing& a, const ScoredRing& b) {
         if (a.key != b.key) return a.key > b.key;
@@ -1908,7 +1942,7 @@ static std::vector<Ring> rankRings(const cv::Mat& panel, const std::vector<Ring>
         bool suppress = false;
         for (const auto& f : out) {
             const double dx = s.r.cx - f.cx, dy = s.r.cy - f.cy;
-            const double lim = 0.75 * std::max(s.r.r, f.r);
+            const double lim = 0.95 * (s.r.r + f.r);
             if (dx * dx + dy * dy < lim * lim) { suppress = true; break; }
         }
         if (!suppress) out.push_back(s.r);
