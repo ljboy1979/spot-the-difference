@@ -201,6 +201,7 @@ struct SlotBadgeCand {
     double cx, cy;
     int x0, y0, w, h, area;
     double fill;
+    double conf = 0.0;     // 字形模板匹配置信度：用于行评分，避免成排门钉等伪圆凭数量压过真槽位行
 };
 
 // 统一的灰度槽位字形模板（64x64 归一化圆内）：✓ 与 ?。
@@ -209,6 +210,8 @@ struct SlotGlyphTemplates {
     std::vector<float> chk;
     std::vector<float> q;
     std::vector<int> diskIdx;
+    cv::Mat chk2d;
+    cv::Mat q2d;
 };
 
 static const SlotGlyphTemplates& slotGlyphTemplates() {
@@ -239,6 +242,18 @@ static const SlotGlyphTemplates& slotGlyphTemplates() {
             for (float& v : vals) v = float(double(v) / norm);
             return vals;
         };
+        auto build2d = [&](const cv::Mat& tplImg) {
+            cv::Mat blurred;
+            cv::GaussianBlur(tplImg, blurred, cv::Size(0, 0), 1.8);
+            double mean = 0.0;
+            for (int idx : t.diskIdx) mean += blurred.at<float>(idx / N, idx % N);
+            mean /= double(std::max<size_t>(1, t.diskIdx.size()));
+            cv::Mat out = cv::Mat::zeros(N, N, CV_32FC1);
+            for (int idx : t.diskIdx) {
+                out.at<float>(idx / N, idx % N) = float(double(blurred.at<float>(idx / N, idx % N)) - mean);
+            }
+            return out;
+        };
 
         cv::Mat big = cv::Mat::zeros(256, 256, CV_8UC1);
         cv::line(big, cv::Point(60, 128), cv::Point(108, 180), cv::Scalar(255), 26, cv::LINE_AA);
@@ -251,6 +266,7 @@ static const SlotGlyphTemplates& slotGlyphTemplates() {
         resized.convertTo(resized, CV_32FC1, 1.0 / 255.0);
         resized.copyTo(chk(cv::Rect(15, 20, 34, 27)));
         t.chk = buildUnit(chk);
+        t.chk2d = build2d(chk);
 
         big = cv::Mat::zeros(256, 256, CV_8UC1);
         cv::putText(big, "?", cv::Point(30, 210), cv::FONT_HERSHEY_SIMPLEX, 5.2, cv::Scalar(255), 18, cv::LINE_AA);
@@ -261,6 +277,7 @@ static const SlotGlyphTemplates& slotGlyphTemplates() {
         resized.convertTo(resized, CV_32FC1, 1.0 / 255.0);
         resized.copyTo(q(cv::Rect(20, 13, 24, 40)));
         t.q = buildUnit(q);
+        t.q2d = build2d(q);
         return t;
     }();
     return tpl;
@@ -268,7 +285,8 @@ static const SlotGlyphTemplates& slotGlyphTemplates() {
 
 // 仅用灰度字形形状区分 ✓ 与 ?：把圆徽章归一化到 64x64，取高通正亮度字形，
 // 与 ✓ / ? 两个灰度模板做归一化相关，分高者即字形类别。
-static bool slotBadgeIsCheck(const cv::Mat& gray, double cx, double cy, double r) {
+static bool slotBadgeGlyphInfo(const cv::Mat& gray, double cx, double cy, double r, double& confOut) {
+    confOut = 0.0;
     if (r <= 1.0) return false;
     const int N = 64;
     const double half = 1.05 * r;
@@ -310,6 +328,7 @@ static bool slotBadgeIsCheck(const cv::Mat& gray, double cx, double cy, double r
         sc += vn * double(tpl.chk[i]);
         sq += vn * double(tpl.q[i]);
     }
+    confOut = std::max(sc, sq);
     return sc > sq;
 }
 
@@ -363,7 +382,7 @@ static std::vector<SlotBadgeCand> slotBadgeCandidates(const cv::Mat& img, double
         if (a.y != b.y) return a.y < b.y;
         return a.x < b.x;
     });
-    struct ClusterC { int x, y, w, h, area; double cx, cy; char kind; };
+    struct ClusterC { int x, y, w, h, area; double cx, cy; char kind; double conf; };
     std::vector<ClusterC> clusters;
     for (const auto& c : raw) {
         double cx = c.x + c.w / 2.0, cy = c.y + c.h / 2.0;
@@ -375,8 +394,9 @@ static std::vector<SlotBadgeCand> slotBadgeCandidates(const cv::Mat& img, double
         }
         if (dup) continue;
         double rr = 0.5 * std::min(c.w, c.h);
-        char kind = slotBadgeIsCheck(gray, cx, cy, rr) ? 'G' : 'Q';
-        clusters.push_back({c.x, c.y, c.w, c.h, c.area, cx, cy, kind});
+        double conf = 0.0;
+        char kind = slotBadgeGlyphInfo(gray, cx, cy, rr, conf) ? 'G' : 'Q';
+        clusters.push_back({c.x, c.y, c.w, c.h, c.area, cx, cy, kind, conf});
     }
     const double sx = double(W) / double(normW), sy = double(top) / double(normH);
     for (const auto& c : clusters) {
@@ -387,7 +407,7 @@ static std::vector<SlotBadgeCand> slotBadgeCandidates(const cv::Mat& img, double
         int h = std::max(1, int(std::lround(c.h * sy)));
         int area = std::max(1, int(std::lround(c.area * sx * sy)));
         double fill = double(c.area) / double(std::max(1, c.w * c.h));
-        out.push_back({c.kind, c.cx * sx, coy, x0, y0, w, h, area, fill});
+        out.push_back({c.kind, c.cx * sx, coy, x0, y0, w, h, area, fill, c.conf});
     }
     return out;
 }
@@ -422,25 +442,170 @@ static std::vector<SlotBadgeCand> houghSlotBadgeCandidates(const cv::Mat& img, i
     const double kPi = 3.14159265358979323846;
     for (const auto& cc : circles) {
         const double cx = cc[0], cy = cc[1], r = cc[2];
-        char kind = slotBadgeIsCheck(gray, cx, cy, r) ? 'G' : 'Q';
+        double conf = 0.0;
+        char kind = slotBadgeGlyphInfo(gray, cx, cy, r, conf) ? 'G' : 'Q';
         int x0 = int(std::lround((cx - r) * sx));
         int y0 = int(std::lround((cy - r) * sy));
         int w = std::max(1, int(std::lround(2.0 * r * sx)));
         int h = std::max(1, int(std::lround(2.0 * r * sy)));
         double area = kPi * r * r * sx * sy;
         out.push_back({kind, cx * sx, cy * sy, x0, y0, w, h,
-                       std::max(1, int(std::lround(area))), float(kPi / 4.0)});
+                       std::max(1, int(std::lround(area))), float(kPi / 4.0), conf});
     }
     return out;
 }
 
-// 从候选圆中挑出“同一横排”的一行（间距变异系数<=0.18，数量多、间距规整、位置更靠上优先）
+// 直接在高通灰度图上匹配 ✓ / ? 字形，按等距同高成行挑槽位行。
+// 作为圆轮廓方式（Canny/Hough）的独立兜底：即使两套圆检测在某个平台退化，
+// 只要槽位行里能看到一排 ?/✓ 字形也能读对数量。坐标换算回原图。与 Python _glyph_template_slot_row 同源。
+static std::vector<SlotBadgeCand> glyphTemplateSlotRow(const cv::Mat& img) {
+    std::vector<SlotBadgeCand> out;
+    const int H = img.rows, W = img.cols;
+    if (H < 60 || W < 60) return out;
+    const int top = std::min(H, std::max(60, int(std::lround(H * 0.50))));
+    const int normW = 960;
+    const int normH = std::max(1, int(std::lround(double(top) * normW / double(W))));
+    cv::Mat roi = img.rowRange(0, top);
+    cv::Mat roiNorm;
+    if (W != normW || top != normH) {
+        int interp = (W > normW) ? cv::INTER_AREA : cv::INTER_CUBIC;
+        cv::resize(roi, roiNorm, cv::Size(normW, normH), 0, 0, interp);
+    } else {
+        roiNorm = roi;
+    }
+    cv::Mat gray;
+    if (roiNorm.channels() == 3) cv::cvtColor(roiNorm, gray, cv::COLOR_BGR2GRAY);
+    else if (roiNorm.channels() == 4) cv::cvtColor(roiNorm, gray, cv::COLOR_BGRA2GRAY);
+    else gray = roiNorm;
+    cv::Mat gf, blur, d;
+    gray.convertTo(gf, CV_32FC1);
+    cv::GaussianBlur(gf, blur, cv::Size(0, 0), 7.0);
+    cv::subtract(gf, blur, d);
+    cv::max(d, 0.0, d);
+    const SlotGlyphTemplates& tpl = slotGlyphTemplates();
+    cv::Mat rc, rq;
+    cv::matchTemplate(d, tpl.chk2d, rc, cv::TM_CCOEFF_NORMED);
+    cv::matchTemplate(d, tpl.q2d, rq, cv::TM_CCOEFF_NORMED);
+    if (rc.empty() || rq.empty()) return out;
+    cv::Mat rm, margin, dil;
+    cv::max(rc, rq, rm);
+    cv::absdiff(rc, rq, margin);
+    cv::dilate(rm, dil, cv::getStructuringElement(cv::MORPH_RECT, cv::Size(31, 31)));
+    struct GlyphPt { double x, y, conf; char kind; };
+    std::vector<GlyphPt> pts;
+    for (int y = 0; y < rm.rows; ++y) {
+        for (int x = 0; x < rm.cols; ++x) {
+            float v = rm.at<float>(y, x);
+            if (v <= 0.28f) continue;
+            if (v != dil.at<float>(y, x)) continue;
+            if (margin.at<float>(y, x) <= 0.03f) continue;
+            pts.push_back({double(x) + 32.0, double(y) + 32.0, double(v),
+                           rc.at<float>(y, x) > rq.at<float>(y, x) ? 'G' : 'Q'});
+        }
+    }
+    if (pts.empty()) return out;
+    std::sort(pts.begin(), pts.end(), [](const GlyphPt& a, const GlyphPt& b) {
+        return a.conf > b.conf;
+    });
+    std::vector<GlyphPt> keep;
+    for (const auto& p : pts) {
+        bool near = false;
+        for (const auto& k : keep) {
+            double dx = p.x - k.x, dy = p.y - k.y;
+            if (dx * dx + dy * dy <= 30.0 * 30.0) { near = true; break; }
+        }
+        if (!near) keep.push_back(p);
+    }
+    std::vector<GlyphPt> best;
+    bool hasBest = false;
+    double bestScore = 0.0, bestGcv = 0.0, bestMeanY = 0.0;
+    for (const auto& seed : keep) {
+        std::vector<GlyphPt> band;
+        for (const auto& p : keep) {
+            if (std::fabs(p.y - seed.y) <= 12.0) band.push_back(p);
+        }
+        if (band.size() < 3) continue;
+        std::sort(band.begin(), band.end(), [](const GlyphPt& a, const GlyphPt& b) {
+            return a.x < b.x;
+        });
+        std::vector<double> gaps;
+        for (size_t i = 0; i + 1 < band.size(); ++i) gaps.push_back(band[i + 1].x - band[i].x);
+        const double med = medianOf(gaps);
+        if (med <= 0.0) continue;
+        std::vector<std::vector<GlyphPt>> chains;
+        std::vector<GlyphPt> cur{band[0]};
+        for (size_t i = 0; i < gaps.size(); ++i) {
+            if (gaps[i] > 2.2 * med) {
+                chains.push_back(cur);
+                cur.clear();
+            }
+            cur.push_back(band[i + 1]);
+        }
+        chains.push_back(cur);
+        for (const auto& ch : chains) {
+            if (ch.size() < 3) continue;
+            std::vector<double> cg;
+            double meanGap = 0.0;
+            for (size_t i = 0; i + 1 < ch.size(); ++i) {
+                double g = ch[i + 1].x - ch[i].x;
+                cg.push_back(g);
+                meanGap += g;
+            }
+            meanGap /= double(cg.size());
+            if (meanGap <= 0.0) continue;
+            double var = 0.0;
+            for (double g : cg) { double dd = g - meanGap; var += dd * dd; }
+            const double gcv = std::sqrt(var / double(cg.size())) / std::max(1e-6, meanGap);
+            if (gcv > 0.18) continue;
+            double confSum = 0.0, meanY = 0.0;
+            for (const auto& p : ch) {
+                confSum += std::max(0.0, p.conf - 0.22);
+                meanY += p.y;
+            }
+            meanY /= double(ch.size());
+            const double score = double(ch.size()) + 3.0 * confSum;
+            bool better = !hasBest || score > bestScore ||
+                          (score == bestScore &&
+                           (ch.size() > best.size() ||
+                            (ch.size() == best.size() &&
+                             (gcv < bestGcv || (gcv == bestGcv && meanY < bestMeanY)))));
+            if (better) {
+                best = ch;
+                bestScore = score;
+                bestGcv = gcv;
+                bestMeanY = meanY;
+                hasBest = true;
+            }
+        }
+    }
+    if (best.empty()) return out;
+    std::sort(best.begin(), best.end(), [](const GlyphPt& a, const GlyphPt& b) {
+        return a.x < b.x;
+    });
+    const double sx = double(W) / double(normW), sy = double(top) / double(normH);
+    const double kPi = 3.14159265358979323846;
+    const double r = 30.0;
+    for (const auto& p : best) {
+        int x0 = int(std::lround((p.x - r) * sx));
+        int y0 = int(std::lround((p.y - r) * sy));
+        int w = std::max(1, int(std::lround(2.0 * r * sx)));
+        int h = std::max(1, int(std::lround(2.0 * r * sy)));
+        int area = std::max(1, int(std::lround(kPi * r * r * sx * sy)));
+        out.push_back({p.kind, p.x * sx, p.y * sy, x0, y0, w, h, area,
+                       float(kPi / 4.0), p.conf});
+    }
+    return out;
+}
+
+// 从候选圆中挑出“同一横排”的一行（间距变异系数<=0.18）：
+// 主排序用 数量 + 字形模板置信度加权，避免画面里成排门钉等伪圆凭数量压过真正的槽位行；
+// 其次看数量、间距规整度、位置更靠上。
 static std::vector<SlotBadgeCand> pickBadgeRow(const std::vector<SlotBadgeCand>& cands, double sc) {
     std::vector<SlotBadgeCand> best;
     if (cands.empty()) return best;
     const double rowTol = 24.0 * sc;
     bool hasBest = false;
-    double bestMeanY = 0.0, bestGcv = 0.0;
+    double bestMeanY = 0.0, bestGcv = 0.0, bestScore = 0.0;
     for (const auto& seed : cands) {
         std::vector<SlotBadgeCand> band;
         for (const auto& c : cands) {
@@ -463,8 +628,13 @@ static std::vector<SlotBadgeCand> pickBadgeRow(const std::vector<SlotBadgeCand>&
         });
         std::vector<SlotBadgeCand> ded;
         for (const auto& c : band) {
-            if (!ded.empty() && std::fabs(c.cx - ded.back().cx) < 0.5 * std::min(c.w, ded.back().w)) {
-                if (c.area > ded.back().area) ded.back() = c;
+            // 同一槽位圆会被 Canny 和 Hough 各检出一次，也可能出现略偏心的重复圆；
+            // 槽位圆心间距约等于一个圆宽，0.72 倍圆宽内视为同一槽位，保留字形置信度更高的候选。
+            if (!ded.empty() && std::fabs(c.cx - ded.back().cx) < 0.72 * std::min(c.w, ded.back().w)) {
+                if (c.conf > ded.back().conf ||
+                    (c.conf == ded.back().conf && c.area > ded.back().area)) {
+                    ded.back() = c;
+                }
             } else {
                 ded.push_back(c);
             }
@@ -500,16 +670,23 @@ static std::vector<SlotBadgeCand> pickBadgeRow(const std::vector<SlotBadgeCand>&
             for (double g : cg) { double d = g - meanGap; var += d * d; }
             double gcv = std::sqrt(var / double(cg.size())) / std::max(1e-6, meanGap);
             if (gcv > 0.18) continue;
-            double meanY = 0.0;
-            for (const auto& c : ch) meanY += c.cy;
+            double meanY = 0.0, confSum = 0.0;
+            for (const auto& c : ch) {
+                meanY += c.cy;
+                confSum += std::max(0.0, c.conf - 0.20);
+            }
             meanY /= double(ch.size());
-            bool better = !hasBest || ch.size() > best.size() ||
-                          (ch.size() == best.size() &&
-                           (gcv < bestGcv || (gcv == bestGcv && meanY < bestMeanY)));
+            const double rowScore = double(ch.size()) + 3.0 * confSum;
+            bool better = !hasBest || rowScore > bestScore ||
+                          (rowScore == bestScore &&
+                           (ch.size() > best.size() ||
+                            (ch.size() == best.size() &&
+                             (gcv < bestGcv || (gcv == bestGcv && meanY < bestMeanY)))));
             if (better) {
                 best = ch;
                 bestMeanY = meanY;
                 bestGcv = gcv;
+                bestScore = rowScore;
                 hasBest = true;
             }
         }
@@ -526,12 +703,9 @@ static bool statusBadgeBottom(const cv::Mat& img, int& outBottom) {
     outBottom = -1;
     double sc = 1.0;
     std::vector<SlotBadgeCand> cands = slotBadgeCandidates(img, sc);
+    std::vector<SlotBadgeCand> hcands = houghSlotBadgeCandidates(img);
+    cands.insert(cands.end(), hcands.begin(), hcands.end());
     std::vector<SlotBadgeCand> row = pickBadgeRow(cands, sc);
-    if (row.size() < 3) {
-        std::vector<SlotBadgeCand> hcands = houghSlotBadgeCandidates(img);
-        std::vector<SlotBadgeCand> hrow = pickBadgeRow(hcands, sc);
-        if (hrow.size() >= 3) row = hrow;
-    }
     if (row.size() < 3) return false;
     int mx = -1;
     for (const auto& c : row) mx = std::max(mx, c.y0 + c.h);
@@ -2782,11 +2956,24 @@ static Slots readStatusSlots(const cv::Mat& img, int /*a0*/ = 0) {
     Slots res;
     double sc = 1.0;
     std::vector<SlotBadgeCand> cands = slotBadgeCandidates(img, sc);
+    std::vector<SlotBadgeCand> hcands = houghSlotBadgeCandidates(img);
+    // 两种圆候选始终合并后再选同一横排：Canny 漏检/误检时 Hough 的完整圆行可以兜底，
+    // 两套结果互相补充，避免某一种轮廓检测在特定平台或压缩图上退化后直接选错行。
+    cands.insert(cands.end(), hcands.begin(), hcands.end());
     std::vector<SlotBadgeCand> row = pickBadgeRow(cands, sc);
-    if (row.size() < 4) {
-        std::vector<SlotBadgeCand> hcands = houghSlotBadgeCandidates(img);
-        std::vector<SlotBadgeCand> hrow = pickBadgeRow(hcands, sc);
-        if (hrow.size() >= 3 && (row.size() < 3 || hrow.size() > row.size())) row = hrow;
+    double rowConf = -1.0;
+    if (!row.empty()) {
+        for (const auto& c : row) rowConf += c.conf;
+        rowConf /= double(row.size());
+    }
+    if (row.size() < 3 || rowConf < 0.30) {
+        std::vector<SlotBadgeCand> trow = glyphTemplateSlotRow(img);
+        if (trow.size() >= 3) {
+            double tconf = 0.0;
+            for (const auto& c : trow) tconf += c.conf;
+            tconf /= double(trow.size());
+            if (row.size() < 3 || (tconf >= 0.32 && trow.size() >= row.size())) row = trow;
+        }
     }
     if (row.size() >= 3) {
         int ck = 0;
